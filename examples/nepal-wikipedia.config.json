@@ -25,6 +25,11 @@
     "context_header": "Retrieved context:"
   },
   "rag": {
+    "top_k": 8,
+    "max_context_chars": 8000,
+    "proximity_window": 30,
+    "low_confidence_threshold": 1.2,
+    "intent_rules": {},
     "query_stopwords": [
       "a",
       "an",
@@ -45,31 +50,18 @@
       "who"
     ],
     "query_aliases": {
-      "best": [
-        "top",
-        "leading",
-        "notable",
-        "premier"
-      ],
-      "visit": [
-        "tourism",
-        "tourist",
-        "visitors",
-        "travel",
-        "destinations"
-      ],
-      "place": [
-        "destination",
-        "destinations",
-        "site",
-        "sites"
-      ],
-      "places": [
-        "destination",
-        "destinations",
-        "site",
-        "sites"
-      ]
+      "best": ["top", "leading", "notable", "premier"],
+      "visit": ["tourism", "tourist", "travel", "destinations"],
+      "place": ["destination", "site", "location", "attraction"],
+      "places": ["destinations", "sites", "locations", "attractions"],
+      "population": ["demographics", "census", "populace"],
+      "capital": ["metropolis", "seat of government"],
+      "economy": ["gdp", "industry", "trade", "exports", "imports"],
+      "history": ["past", "origin", "background", "historical"],
+      "geography": ["terrain", "landscape", "elevation", "topography"],
+      "culture": ["tradition", "customs", "heritage", "festival"],
+      "leader": ["prime minister", "president", "monarch"],
+      "language": ["dialect", "linguistic"]
     }
   },
   "providers": {

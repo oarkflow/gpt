@@ -20,21 +20,25 @@ import (
 )
 
 type Options struct {
-	DataDir       string
-	DocumentStore *storage.DocumentStore
-	MetaStore     *storage.SQLiteStore
+	DataDir         string
+	DocumentStore   *storage.DocumentStore
+	MetaStore       *storage.SQLiteStore
+	Synonyms        *SynonymGraph
+	ProximityWindow int
 }
 
 type Index struct {
-	mu          sync.RWMutex
-	dataDir     string
-	segmentPath string
-	docStore    *storage.DocumentStore
-	metaStore   *storage.SQLiteStore
-	docs        map[string]domain.Document
-	chunks      map[string]domain.Chunk
-	postings    map[string]map[string]int
-	docFreq     map[string]int
+	mu              sync.RWMutex
+	dataDir         string
+	segmentPath     string
+	docStore        *storage.DocumentStore
+	metaStore       *storage.SQLiteStore
+	synonyms        *SynonymGraph
+	proximityWindow int
+	docs            map[string]domain.Document
+	chunks          map[string]domain.Chunk
+	postings        map[string]map[string]int
+	docFreq         map[string]int
 }
 
 type Stats struct {
@@ -49,19 +53,28 @@ type scoreRow struct {
 	score float64
 }
 
+func chooseGraph(graph *SynonymGraph) *SynonymGraph {
+	if graph != nil {
+		return graph
+	}
+	return NewSynonymGraph(nil, nil)
+}
+
 func NewIndex(opts Options) (*Index, error) {
 	if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
 		return nil, err
 	}
 	idx := &Index{
-		dataDir:     opts.DataDir,
-		segmentPath: filepath.Join(opts.DataDir, "segments.jsonl"),
-		docStore:    opts.DocumentStore,
-		metaStore:   opts.MetaStore,
-		docs:        map[string]domain.Document{},
-		chunks:      map[string]domain.Chunk{},
-		postings:    map[string]map[string]int{},
-		docFreq:     map[string]int{},
+		dataDir:         opts.DataDir,
+		segmentPath:     filepath.Join(opts.DataDir, "segments.jsonl"),
+		docStore:        opts.DocumentStore,
+		metaStore:       opts.MetaStore,
+		synonyms:        chooseGraph(opts.Synonyms),
+		proximityWindow: chooseInt(opts.ProximityWindow, 30),
+		docs:            map[string]domain.Document{},
+		chunks:          map[string]domain.Chunk{},
+		postings:        map[string]map[string]int{},
+		docFreq:         map[string]int{},
 	}
 	if err := idx.load(); err != nil {
 		return nil, err
@@ -80,7 +93,7 @@ func (i *Index) AddDocument(ctx context.Context, doc domain.Document) error {
 	}
 	doc.UpdatedAt = time.Now().UTC()
 	doc.ContentSHA = checksum(doc.Content)
-	chunks := ChunkDocument(doc)
+	chunks := enrichChunks(doc, ChunkDocument(doc), i.synonyms)
 	i.docs[doc.ID] = doc
 	if err := i.docStore.Save(doc); err != nil {
 		return err
@@ -88,7 +101,7 @@ func (i *Index) AddDocument(ctx context.Context, doc domain.Document) error {
 	for _, chunk := range chunks {
 		i.chunks[chunk.ID] = chunk
 		seen := map[string]bool{}
-		for _, tok := range tokenize(indexableChunkText(chunk)) {
+		for _, tok := range tokenize(indexableChunkText(chunk, i.synonyms)) {
 			if i.postings[tok] == nil {
 				i.postings[tok] = map[string]int{}
 			}
@@ -105,8 +118,8 @@ func (i *Index) AddDocument(ctx context.Context, doc domain.Document) error {
 func (i *Index) Search(ctx context.Context, query string, limit int, acl []string) ([]domain.SearchResult, error) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	tokens := tokenize(query)
-	queryWeights := queryTokenWeights(query)
+	tokens := i.queryTokens(query)
+	queryWeights := queryTokenWeights(tokens)
 	if limit <= 0 {
 		limit = 5
 	}
@@ -133,11 +146,8 @@ func (i *Index) Search(ctx context.Context, query string, limit int, acl []strin
 				dl = 1
 			}
 			k1 := 1.2
-			b := 0.75
+			b := 0.4
 			avgdl := 120.0
-			if idf > 3 {
-				idf = 3
-			}
 			score := queryWeight * idf * ((float64(tf) * (k1 + 1)) / (float64(tf) + k1*(1-b+b*(dl/avgdl))))
 			scores[chunkID] += score
 			if score > bestByToken[tok].score {
@@ -150,6 +160,9 @@ func (i *Index) Search(ctx context.Context, query string, limit int, acl []strin
 			continue
 		}
 		if boost := i.sectionBoost(chunk, tokens, N); boost > 0 {
+			scores[chunkID] += boost
+		}
+		if boost := proximityBonus(chunk.Text, tokens, i.proximityWindow); boost > 0 {
 			scores[chunkID] += boost
 		}
 	}
@@ -181,14 +194,102 @@ func (i *Index) Search(ctx context.Context, query string, limit int, acl []strin
 	return results, nil
 }
 
+func (i *Index) SearchMulti(ctx context.Context, queries []string, limit int, acl []string) ([]domain.SearchResult, error) {
+	if len(queries) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	const rrfK = 60.0
+	scores := map[string]float64{}
+	best := map[string]domain.SearchResult{}
+	for _, query := range uniqueStrings(queries) {
+		results, err := i.Search(ctx, query, limit*4, acl)
+		if err != nil {
+			return nil, err
+		}
+		for rank, result := range results {
+			scores[result.Chunk.ID] += 1 / (float64(rank+1) + rrfK)
+			if prior, ok := best[result.Chunk.ID]; !ok || result.Score > prior.Score {
+				best[result.Chunk.ID] = result
+			}
+		}
+	}
+	rows := make([]scoreRow, 0, len(scores))
+	for id, score := range scores {
+		rows = append(rows, scoreRow{id: id, score: score})
+	}
+	sort.Slice(rows, func(a, b int) bool { return rows[a].score > rows[b].score })
+	rows = diversifyRowsBySource(rows, best, limit)
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	out := make([]domain.SearchResult, 0, len(rows))
+	for _, row := range rows {
+		result := best[row.id]
+		if result.Chunk.Metadata == nil {
+			result.Chunk.Metadata = map[string]string{}
+		}
+		result.Chunk.Metadata["rrf_score"] = fmt.Sprintf("%.6f", row.score)
+		out = append(out, result)
+	}
+	return out, nil
+}
+
+func diversifyRowsBySource(rows []scoreRow, best map[string]domain.SearchResult, limit int) []scoreRow {
+	if limit <= 1 || len(rows) <= 1 {
+		return rows
+	}
+	selected := make([]scoreRow, 0, limit)
+	seenRows := map[string]bool{}
+	seenSources := map[string]bool{}
+	for _, row := range rows {
+		source := best[row.id].Citation.SourceID
+		if source == "" || seenSources[source] {
+			continue
+		}
+		selected = append(selected, row)
+		seenRows[row.id] = true
+		seenSources[source] = true
+		if len(selected) == limit {
+			return selected
+		}
+	}
+	for _, row := range rows {
+		if seenRows[row.id] {
+			continue
+		}
+		selected = append(selected, row)
+		if len(selected) == limit {
+			break
+		}
+	}
+	sort.Slice(selected, func(i, j int) bool { return selected[i].score > selected[j].score })
+	return selected
+}
+
 func commonTerm(token string, docFreq int, totalChunks float64) bool {
 	if totalChunks <= 8 {
 		return false
 	}
-	if len([]rune(token)) < 4 {
+	if len([]rune(token)) < 4 && shortTokenStopword(token) {
 		return true
 	}
 	return float64(docFreq)/totalChunks > 0.35
+}
+
+func shortTokenStopword(token string) bool {
+	switch token {
+	case "the", "and", "for", "are", "but", "not", "you", "all", "can",
+		"had", "her", "was", "one", "our", "out", "has", "its", "let",
+		"may", "who", "did", "get", "him", "his", "how", "man", "new",
+		"now", "old", "see", "way", "any", "few", "got", "own", "say",
+		"she", "too", "use":
+		return true
+	default:
+		return false
+	}
 }
 
 func (i *Index) sectionBoost(chunk domain.Chunk, tokens []string, totalChunks float64) float64 {
@@ -211,7 +312,8 @@ func (i *Index) sectionBoost(chunk domain.Chunk, tokens []string, totalChunks fl
 		if commonTerm(token, i.docFreq[token], totalChunks) {
 			continue
 		}
-		boost += 25
+		tokenIDF := math.Log(1 + (totalChunks-float64(i.docFreq[token])+0.5)/(float64(i.docFreq[token])+0.5))
+		boost += 6 * tokenIDF
 	}
 	return boost
 }
@@ -262,27 +364,129 @@ func rowscore(id string, rows []scoreRow) float64 {
 	return 0
 }
 
-func queryTokenWeights(query string) map[string]float64 {
-	raw := rawTokens(query)
+func (i *Index) queryTokens(query string) []string {
+	var tokens []string
+	if i.synonyms != nil {
+		tokens = i.synonyms.ContentTokens(query)
+	} else {
+		tokens = tokenize(query)
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, token := range tokens {
+		if genericSearchTerm(token) || seen[token] {
+			continue
+		}
+		seen[token] = true
+		out = append(out, token)
+	}
+	if len(out) == 0 {
+		return tokens
+	}
+	return out
+}
+
+func genericSearchTerm(token string) bool {
+	switch token {
+	case "country", "countries", "countri", "countrie", "page", "article", "source", "data", "information":
+		return true
+	default:
+		return false
+	}
+}
+
+func queryTokenWeights(tokens []string) map[string]float64 {
 	weights := map[string]float64{}
-	for _, token := range raw {
-		for _, variant := range tokenVariants(token) {
-			if weights[variant] == 0 {
-				weights[variant] = 1
-			}
+	for _, token := range tokens {
+		if weights[token] == 0 {
+			weights[token] = 1
 		}
 	}
 	return weights
 }
 
+func proximityBonus(text string, tokens []string, window int) float64 {
+	if window <= 0 || len(tokens) < 2 {
+		return 0
+	}
+	positionsByToken := map[string][]int{}
+	pos := 0
+	for _, raw := range rawTokens(text) {
+		for _, token := range tokenVariants(raw) {
+			positionsByToken[token] = append(positionsByToken[token], pos)
+		}
+		pos++
+	}
+	queryTokens := make([]string, 0, len(tokens))
+	seen := map[string]bool{}
+	for _, token := range tokens {
+		if seen[token] || len(positionsByToken[token]) == 0 {
+			continue
+		}
+		seen[token] = true
+		queryTokens = append(queryTokens, token)
+	}
+	if len(queryTokens) < 2 {
+		return 0
+	}
+	bestSpan := window + 1
+	for i := 0; i < len(queryTokens); i++ {
+		for j := i + 1; j < len(queryTokens); j++ {
+			span := closestSpan(positionsByToken[queryTokens[i]], positionsByToken[queryTokens[j]])
+			if span < bestSpan {
+				bestSpan = span
+			}
+		}
+	}
+	if bestSpan > window {
+		return 0
+	}
+	return 3 + (float64(window-bestSpan) / float64(window) * 7)
+}
+
+func closestSpan(a, b []int) int {
+	best := int(^uint(0) >> 1)
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		diff := a[ia] - b[ib]
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff < best {
+			best = diff
+		}
+		if a[ia] < b[ib] {
+			ia++
+		} else {
+			ib++
+		}
+	}
+	return best
+}
+
 func (i *Index) Rebuild(ctx context.Context) error {
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	i.docs = map[string]domain.Document{}
 	i.chunks = map[string]domain.Chunk{}
 	i.postings = map[string]map[string]int{}
 	i.docFreq = map[string]int{}
 	_ = os.Remove(i.segmentPath)
+	i.mu.Unlock()
+	if i.docStore == nil {
+		return nil
+	}
+	docs, err := i.docStore.ListLatest()
+	if err != nil {
+		return err
+	}
+	for _, doc := range docs {
+		if strings.TrimSpace(doc.Content) == "" {
+			continue
+		}
+		if err := i.AddDocument(ctx, doc); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -382,7 +586,7 @@ func (i *Index) load() error {
 		for _, chunk := range row.Chunks {
 			i.chunks[chunk.ID] = chunk
 			seen := map[string]bool{}
-			for _, tok := range tokenize(indexableChunkText(chunk)) {
+			for _, tok := range tokenize(indexableChunkText(chunk, i.synonyms)) {
 				if i.postings[tok] == nil {
 					i.postings[tok] = map[string]int{}
 				}
@@ -403,7 +607,7 @@ func tokenize(input string) []string {
 	seen := map[string]bool{}
 	for _, p := range parts {
 		for _, tok := range tokenVariants(p) {
-			if len([]rune(tok)) < 3 || seen[tok] {
+			if len([]rune(tok)) < 2 || seen[tok] {
 				continue
 			}
 			seen[tok] = true
@@ -415,20 +619,20 @@ func tokenize(input string) []string {
 
 func rawTokens(input string) []string {
 	input = strings.ToLower(input)
-	replacer := strings.NewReplacer(",", " ", ".", " ", ":", " ", ";", " ", "\n", " ", "\t", " ", "(", " ", ")", " ")
+	replacer := strings.NewReplacer(",", " ", ".", " ", ":", " ", ";", " ", "?", " ", "!", " ", "\n", " ", "\t", " ", "(", " ", ")", " ")
 	input = replacer.Replace(input)
 	parts := strings.Fields(input)
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
 		p = strings.Trim(p, `"'’“”‘’[]{}<>/\\|*_+=~`)
-		if len([]rune(p)) >= 3 {
+		if len([]rune(p)) >= 2 {
 			out = append(out, p)
 		}
 	}
 	return out
 }
 
-func indexableChunkText(chunk domain.Chunk) string {
+func indexableChunkText(chunk domain.Chunk, graph *SynonymGraph) string {
 	var parts []string
 	if section := strings.TrimSpace(chunk.Metadata["section"]); section != "" {
 		for idx := 0; idx < 12; idx++ {
@@ -446,38 +650,52 @@ func indexableChunkText(chunk domain.Chunk) string {
 			parts = append(parts, subject)
 		}
 	}
+	if len(chunk.Entities) > 0 {
+		for idx := 0; idx < 8; idx++ {
+			parts = append(parts, strings.Join(chunk.Entities, " "))
+		}
+	}
+	if len(chunk.Aliases) > 0 {
+		for idx := 0; idx < 6; idx++ {
+			parts = append(parts, strings.Join(chunk.Aliases, " "))
+		}
+	}
+	if first := firstSentence(chunk.Text); first != "" {
+		for idx := 0; idx < 4; idx++ {
+			parts = append(parts, first)
+		}
+	}
+	if graph != nil {
+		parts = append(parts, strings.Join(graph.ExpandQuery(strings.Join(append(chunk.Entities, chunk.Aliases...), " ")), " "))
+	}
+	if chunk.SourceURL != "" {
+		parts = append(parts, chunk.SourceURL)
+	}
 	parts = append(parts, chunk.Text)
 	return strings.TrimSpace(strings.Join(parts, " "))
 }
 
-func documentSubject(title string) string {
-	title = strings.TrimSpace(title)
-	if title == "" || !strings.Contains(title, "://") {
+func firstSentence(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
 		return ""
 	}
-	if idx := strings.Index(title, " / "); idx >= 0 {
-		title = strings.TrimSpace(title[:idx])
+	for idx, r := range text {
+		if r == '.' || r == '?' || r == '!' || r == '\n' {
+			return strings.TrimSpace(text[:idx+len(string(r))])
+		}
 	}
-	title = strings.TrimRight(title, "/")
-	if idx := strings.LastIndex(title, "/"); idx >= 0 {
-		title = title[idx+1:]
-	}
-	title = strings.NewReplacer("_", " ", "-", " ").Replace(title)
-	title = strings.TrimSpace(title)
-	if title == "" || strings.Contains(title, ".") {
-		return ""
-	}
-	return title
+	return text
 }
 
 func tokenVariants(token string) []string {
 	token = strings.Trim(token, `"'’“”‘’[]{}<>/\\|*_+=~`)
-	if len([]rune(token)) < 3 {
+	if len([]rune(token)) < 2 {
 		return nil
 	}
 	var out []string
 	add := func(v string) {
-		if len([]rune(v)) >= 3 {
+		if len([]rune(v)) >= 2 {
 			out = append(out, v)
 		}
 	}
@@ -489,6 +707,9 @@ func tokenVariants(token string) []string {
 		stem := strings.TrimSuffix(token, suffix)
 		if suffix == "ies" || suffix == "ied" {
 			stem += "y"
+		}
+		if (suffix == "s" || suffix == "es") && len([]rune(stem)) <= 4 {
+			continue
 		}
 		add(stem)
 	}
@@ -503,13 +724,16 @@ func ChunkDocument(doc domain.Document) []domain.Chunk {
 	var chunks []domain.Chunk
 	ordinal := 0
 	for _, section := range sections {
-		for _, text := range chunkText(section.Text, 160, 40) {
+		for _, text := range sentenceWindowChunks(section.Text, 400, 2) {
 			metadata := map[string]string{}
 			for k, v := range doc.Metadata {
 				metadata[k] = v
 			}
 			if section.Title != "" {
 				metadata["section"] = section.Title
+			}
+			if lead := firstSentence(text); lead != "" {
+				metadata["lead"] = lead
 			}
 			title := doc.Title
 			if section.Title != "" {
@@ -599,30 +823,86 @@ func looksLikeHeading(line string) bool {
 	return letters > 0
 }
 
-func chunkText(text string, maxWords, overlap int) []string {
-	words := strings.Fields(text)
-	if len(words) == 0 {
+func sentenceWindowChunks(text string, maxWords, overlapSentences int) []string {
+	sentences := splitSentences(text)
+	if len(sentences) == 0 {
 		return nil
 	}
 	if maxWords <= 0 {
-		maxWords = 160
+		maxWords = 400
 	}
-	if overlap < 0 || overlap >= maxWords {
-		overlap = 0
+	if overlapSentences < 0 {
+		overlapSentences = 0
 	}
-	step := maxWords - overlap
 	var chunks []string
-	for start := 0; start < len(words); start += step {
-		end := start + maxWords
-		if end > len(words) {
-			end = len(words)
+	for start := 0; start < len(sentences); {
+		end := start
+		words := 0
+		for end < len(sentences) {
+			count := len(strings.Fields(sentences[end]))
+			if end > start && words+count > maxWords {
+				break
+			}
+			words += count
+			end++
 		}
-		chunks = append(chunks, strings.Join(words[start:end], " "))
-		if end == len(words) {
+		if end == start {
+			end++
+		}
+		chunk := strings.TrimSpace(strings.Join(sentences[start:end], " "))
+		if chunk != "" {
+			chunks = append(chunks, chunk)
+		}
+		if end >= len(sentences) {
 			break
 		}
+		next := end - overlapSentences
+		if next <= start {
+			next = end
+		}
+		start = next
 	}
 	return chunks
+}
+
+func splitSentences(text string) []string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	var out []string
+	start := 0
+	for idx, r := range text {
+		if r != '.' && r != '?' && r != '!' && r != '\n' {
+			continue
+		}
+		if r == '.' && idx > 0 && idx+1 < len(text) && text[idx-1] >= '0' && text[idx-1] <= '9' && text[idx+1] >= '0' && text[idx+1] <= '9' {
+			continue
+		}
+		end := idx + len(string(r))
+		sentence := strings.TrimSpace(text[start:end])
+		if sentence != "" {
+			out = append(out, sentence)
+		}
+		start = end
+	}
+	if start < len(text) {
+		sentence := strings.TrimSpace(text[start:])
+		if sentence != "" {
+			out = append(out, sentence)
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, text)
+	}
+	return out
+}
+
+func chooseInt(value, fallback int) int {
+	if value > 0 {
+		return value
+	}
+	return fallback
 }
 
 func checksum(s string) string {
@@ -651,6 +931,9 @@ func snippet(text, query string) string {
 	}
 	idx := strings.Index(strings.ToLower(text), q)
 	if idx < 0 {
+		idx = firstTokenMatchIndex(text, query)
+	}
+	if idx < 0 {
 		if len(text) > 200 {
 			return text[:200]
 		}
@@ -665,6 +948,40 @@ func snippet(text, query string) string {
 		end = len(text)
 	}
 	return text[start:end]
+}
+
+func firstTokenMatchIndex(text, query string) int {
+	lower := strings.ToLower(text)
+	for _, token := range tokenize(query) {
+		if !snippetAnchorTerm(token) {
+			continue
+		}
+		if idx := strings.Index(lower, token); idx >= 0 {
+			return idx
+		}
+	}
+	best := -1
+	for _, token := range tokenize(query) {
+		if genericSearchTerm(token) || len([]rune(token)) < 4 {
+			continue
+		}
+		idx := strings.Index(lower, token)
+		if idx >= 0 && (best < 0 || idx < best) {
+			best = idx
+		}
+	}
+	return best
+}
+
+func snippetAnchorTerm(token string) bool {
+	switch token {
+	case "area", "border", "borders", "bordered", "bordering", "bord",
+		"capital", "population", "province", "provinces", "currency",
+		"language", "religion", "density", "elevation":
+		return true
+	default:
+		return false
+	}
 }
 
 func allowed(chunkACL, userACL []string) bool {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/oarkflow/gpt/internal/domain"
 )
@@ -47,4 +49,41 @@ func (s *DocumentStore) Load(id string) (domain.Document, error) {
 	defer zr.Close()
 	err = json.NewDecoder(zr).Decode(&doc)
 	return doc, err
+}
+
+func (s *DocumentStore) ListLatest() ([]domain.Document, error) {
+	entries, err := os.ReadDir(s.root)
+	if err != nil {
+		return nil, err
+	}
+	latest := map[string]domain.Document{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json.gz") {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), ".json.gz")
+		doc, err := s.Load(id)
+		if err != nil {
+			return nil, err
+		}
+		key := doc.SourceID + "\x00" + doc.URI
+		if key == "\x00" {
+			key = doc.ID
+		}
+		prior, ok := latest[key]
+		if !ok || doc.UpdatedAt.After(prior.UpdatedAt) || (doc.UpdatedAt.Equal(prior.UpdatedAt) && doc.CreatedAt.After(prior.CreatedAt)) {
+			latest[key] = doc
+		}
+	}
+	docs := make([]domain.Document, 0, len(latest))
+	for _, doc := range latest {
+		docs = append(docs, doc)
+	}
+	sort.Slice(docs, func(i, j int) bool {
+		if docs[i].SourceID == docs[j].SourceID {
+			return docs[i].URI < docs[j].URI
+		}
+		return docs[i].SourceID < docs[j].SourceID
+	})
+	return docs, nil
 }

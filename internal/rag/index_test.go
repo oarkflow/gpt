@@ -225,6 +225,42 @@ func TestIndexSearchBoostsSectionFields(t *testing.T) {
 	}
 }
 
+func TestIndexSearchDoesNotTreatProtectedAreasAsAreaField(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	meta, err := storage.NewSQLiteStore(filepath.Join(root, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := storage.NewDocumentStore(filepath.Join(root, "docs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := NewIndex(Options{
+		DataDir:       filepath.Join(root, "index"),
+		DocumentStore: docs,
+		MetaStore:     meta,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.AddDocument(ctx, domain.Document{
+		SourceID: "manual",
+		URI:      "memory://profile",
+		Title:    "Profile",
+		Content:  "Biodiversity\nMain article: Wildlife of Nepal. Protected areas of Nepal include national parks and conservation regions.\n\nArea\nTotal 147,516 km2.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	results, err := index.Search(ctx, "Area of Nepal", 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) == 0 || results[0].Chunk.Metadata["section"] != "Area" {
+		t.Fatalf("expected area field before protected areas, got %#v", results)
+	}
+}
+
 func TestIndexSearchCombinesDocumentSubjectAndSection(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -265,6 +301,46 @@ func TestIndexSearchCombinesDocumentSubjectAndSection(t *testing.T) {
 	}
 	if len(capital) == 0 || capital[0].Chunk.Metadata["section"] != "Capital" {
 		t.Fatalf("expected capital section first, got %#v", capital)
+	}
+}
+
+func TestIndexSearchIgnoresFillerTermsForBorderQuery(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	meta, err := storage.NewSQLiteStore(filepath.Join(root, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := storage.NewDocumentStore(filepath.Join(root, "docs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := NewIndex(Options{
+		DataDir:       filepath.Join(root, "index"),
+		DocumentStore: docs,
+		MetaStore:     meta,
+		Synonyms:      NewSynonymGraph(nil, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.AddDocument(ctx, domain.Document{
+		SourceID: "wiki",
+		URI:      "memory://nepal",
+		Title:    "Nepal",
+		Content:  "Overview\nIt borders the Tibet Autonomous Region of China to the north, and India to the south, east, and west.\n\nSport\nThe emblem of Nepal depicts the snowy Himalayas and a plain white map of Nepal.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	results, err := index.Search(ctx, "Countries that borders with Nepal", 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) == 0 || results[0].Chunk.Metadata["section"] != "Overview" {
+		t.Fatalf("expected border overview chunk first, got %#v", results)
+	}
+	if !strings.Contains(results[0].Citation.Snippet, "borders") {
+		t.Fatalf("expected snippet to focus on border evidence, got %q", results[0].Citation.Snippet)
 	}
 }
 
@@ -309,6 +385,131 @@ func TestIndexSearchIgnoresCorpusCommonSubjectTerms(t *testing.T) {
 	}
 }
 
+func TestIndexStoresEntityAndAliasMetadata(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	meta, err := storage.NewSQLiteStore(filepath.Join(root, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := storage.NewDocumentStore(filepath.Join(root, "docs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := NewIndex(Options{
+		DataDir:       filepath.Join(root, "index"),
+		DocumentStore: docs,
+		MetaStore:     meta,
+		Synonyms: NewSynonymGraph(map[string][]string{
+			"prime minister": {"head of government", "premier"},
+		}, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.AddDocument(ctx, domain.Document{
+		SourceID: "manual",
+		URI:      "http://example.test/Nepal",
+		Title:    "http://example.test/Nepal",
+		Content:  "Overview\nNepal, officially the Federal Democratic Republic of Nepal, is in South Asia.\n\nGovernment\nThe Prime Minister is the head of government in Kathmandu.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	results, err := index.Search(ctx, "premier kathmandu", 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) == 0 {
+		t.Fatal("expected result")
+	}
+	chunk := results[0].Chunk
+	if len(chunk.Entities) == 0 || !strings.Contains(strings.Join(chunk.Entities, " "), "Kathmandu") {
+		t.Fatalf("expected entity metadata, got %#v", chunk.Entities)
+	}
+	if !strings.Contains(strings.Join(chunk.Aliases, " "), "Federal Democratic Republic") {
+		t.Fatalf("expected document alias metadata, got %#v", chunk.Aliases)
+	}
+}
+
+func TestSearchMultiUsesRRFExpandedQueries(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	meta, err := storage.NewSQLiteStore(filepath.Join(root, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := storage.NewDocumentStore(filepath.Join(root, "docs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := NewIndex(Options{
+		DataDir:       filepath.Join(root, "index"),
+		DocumentStore: docs,
+		MetaStore:     meta,
+		Synonyms: NewSynonymGraph(map[string][]string{
+			"tourism": {"destinations", "travel"},
+		}, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.AddDocument(ctx, domain.Document{
+		SourceID: "manual",
+		URI:      "memory://travel",
+		Title:    "Guide",
+		Content:  "Tourism\nPremier destinations include Pokhara and Chitwan National Park.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	results, err := index.SearchMulti(ctx, []string{"places to visit", "destinations travel"}, 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) == 0 || results[0].Chunk.Metadata["section"] != "Tourism" {
+		t.Fatalf("expected tourism result, got %#v", results)
+	}
+}
+
+func TestSearchMultiReturnsMultipleSources(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	meta, err := storage.NewSQLiteStore(filepath.Join(root, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := storage.NewDocumentStore(filepath.Join(root, "docs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := NewIndex(Options{
+		DataDir:       filepath.Join(root, "index"),
+		DocumentStore: docs,
+		MetaStore:     meta,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range []domain.Document{
+		{SourceID: "wiki", URI: "memory://wiki", Title: "Nepal", Content: "Capital\nKathmandu is the capital of Nepal."},
+		{SourceID: "guide", URI: "memory://guide", Title: "Travel Guide", Content: "Capital\nKathmandu has major heritage sites for visitors."},
+	} {
+		if err := index.AddDocument(ctx, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	results, err := index.SearchMulti(ctx, []string{"Kathmandu capital visitors"}, 4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, result := range results {
+		seen[result.Citation.SourceID] = true
+	}
+	if !seen["wiki"] || !seen["guide"] {
+		t.Fatalf("expected results from both sources, got %#v", results)
+	}
+}
+
 func TestChunkDocumentBuildsSectionBuckets(t *testing.T) {
 	chunks := ChunkDocument(domain.Document{
 		ID:       "doc",
@@ -325,6 +526,31 @@ func TestChunkDocumentBuildsSectionBuckets(t *testing.T) {
 	}
 	if chunks[1].Title != "Guide / Travel" {
 		t.Fatalf("expected section title, got %q", chunks[1].Title)
+	}
+	if chunks[1].Metadata["lead"] == "" {
+		t.Fatalf("expected lead sentence metadata, got %#v", chunks[1].Metadata)
+	}
+}
+
+func TestSentenceWindowChunksOverlapBySentence(t *testing.T) {
+	chunks := sentenceWindowChunks("One short sentence. Two short sentence. Three short sentence. Four short sentence. Five short sentence.", 9, 2)
+	if len(chunks) < 2 {
+		t.Fatalf("expected overlapping chunks, got %#v", chunks)
+	}
+	if !strings.Contains(chunks[0], "Two short sentence.") || !strings.Contains(chunks[1], "Two short sentence.") {
+		t.Fatalf("expected second sentence overlap, got %#v", chunks)
+	}
+	if !strings.Contains(chunks[0], "Three short sentence.") || !strings.Contains(chunks[1], "Three short sentence.") {
+		t.Fatalf("expected third sentence overlap, got %#v", chunks)
+	}
+}
+
+func TestProximityBonusRewardsCloseTerms(t *testing.T) {
+	tokens := tokenize("capital nepal")
+	closeScore := proximityBonus("Kathmandu is the capital of Nepal.", tokens, 30)
+	farScore := proximityBonus("Capital cities are important. One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive twentysix twentyseven twentyeight twentynine thirty Nepal appears later.", tokens, 30)
+	if closeScore <= farScore {
+		t.Fatalf("expected close proximity score > far score, got close=%f far=%f", closeScore, farScore)
 	}
 }
 
@@ -363,5 +589,41 @@ func TestIndexReloadsAndCompactsSegments(t *testing.T) {
 	}
 	if reloaded.Stats().Documents != 1 {
 		t.Fatalf("expected 1 document, got %#v", reloaded.Stats())
+	}
+}
+
+func TestRebuildRestoresLatestStoredDocuments(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	meta, err := storage.NewSQLiteStore(filepath.Join(root, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := storage.NewDocumentStore(filepath.Join(root, "docs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := NewIndex(Options{DataDir: filepath.Join(root, "index"), DocumentStore: docs, MetaStore: meta})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.AddDocument(ctx, domain.Document{SourceID: "wiki", URI: "memory://nepal", Title: "Nepal", Content: "Area\nOld area value."}); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.AddDocument(ctx, domain.Document{SourceID: "wiki", URI: "memory://nepal", Title: "Nepal", Content: "Area\nTotal 147,516 km2."}); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.Rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	results, err := index.Search(ctx, "Area of Nepal", 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) == 0 || !strings.Contains(results[0].Chunk.Text, "147,516") {
+		t.Fatalf("expected rebuilt latest document result, got %#v", results)
+	}
+	if index.Stats().Documents != 1 {
+		t.Fatalf("expected one latest document after rebuild, got %#v", index.Stats())
 	}
 }

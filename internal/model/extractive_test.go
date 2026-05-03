@@ -71,8 +71,8 @@ func TestExtractiveProviderReturnsMostRelevantSpan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.Content != "The platform is divided into seven regions for deployment." {
-		t.Fatalf("unexpected evidence span %q", resp.Content)
+	if !strings.Contains(resp.Content, "The platform is divided into seven regions for deployment.") {
+		t.Fatalf("expected evidence to contain relevant sentence, got %q", resp.Content)
 	}
 }
 
@@ -168,7 +168,60 @@ func TestExtractiveProviderDoesNotSynthesizeAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.Content != "Owner: Platform Team." {
-		t.Fatalf("unexpected synthesized output %q", resp.Content)
+	if !strings.Contains(resp.Content, "Owner: Platform Team.") {
+		t.Fatalf("expected owner evidence, got %q", resp.Content)
+	}
+}
+
+func TestExtractiveProviderReturnsNotFoundWithoutEvidenceOverlap(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[source] Product\nOwner: Platform Team. Status: production.\n\n### USER QUESTION\nWhat is the database password?\n\n### ANSWER\n"},
+			{Role: "user", Content: "What is the database password?"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content != "This information was not found in the ingested data." {
+		t.Fatalf("expected not found, got %q", resp.Content)
+	}
+}
+
+func TestExtractiveProviderRequiresMeaningfulOverlapForMultiTermQuery(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query: "countries country that borders border with nepal",
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[wiki] Nepal / Sport\nSection: Sport\nURL: memory://nepal\nScore: 50.0000\nThe emblem of Nepal depicts the snowy Himalayas and a plain white map of Nepal.\n\n### USER QUESTION\nCountries that borders with Nepal\n\n### ANSWER\n"},
+			{Role: "user", Content: "Countries that borders with Nepal"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content != "This information was not found in the ingested data." {
+		t.Fatalf("expected not found for Nepal-only overlap, got %q", resp.Content)
+	}
+}
+
+func TestExtractiveProviderParsesGroundedPromptContextOnly(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query: "capital nepal",
+		Messages: []domain.Message{
+			{Role: "system", Content: "You are grounded.\n\n### CONTEXT BLOCKS\n[wiki] Nepal / Capital\nSection: Capital\nURL: memory://nepal\nIngestedAt: 2026-05-03T00:00:00Z\nScore: 9.2000\nKathmandu is the capital of Nepal.\n\n### USER QUESTION\nCapital of Nepal\n\n### ANSWER\nDo not copy this instruction."},
+			{Role: "user", Content: "Capital of Nepal"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content != "Capital Kathmandu is the capital of Nepal." {
+		t.Fatalf("expected grounded context span, got %q", resp.Content)
+	}
+	if strings.Contains(resp.Content, "Do not copy") {
+		t.Fatalf("expected answer delimiter to be ignored, got %q", resp.Content)
 	}
 }

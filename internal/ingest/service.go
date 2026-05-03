@@ -58,6 +58,9 @@ func NewService(opts Options) *Service {
 }
 
 func (s *Service) SyncSource(ctx context.Context, sourceID string) error {
+	if strings.TrimSpace(sourceID) == "" {
+		return s.SyncAll(ctx)
+	}
 	for _, src := range s.cfg.Sources {
 		if src.ID != sourceID {
 			continue
@@ -98,6 +101,18 @@ func (s *Service) SyncSource(ctx context.Context, sourceID string) error {
 		})
 	}
 	return fmt.Errorf("source %q not found", sourceID)
+}
+
+func (s *Service) SyncAll(ctx context.Context) error {
+	for _, src := range s.cfg.Sources {
+		if !src.Enabled {
+			continue
+		}
+		if err := s.SyncSource(ctx, src.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) ListSources(ctx context.Context) ([]domain.Source, error) {

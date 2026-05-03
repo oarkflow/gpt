@@ -65,8 +65,19 @@ type PromptConfig struct {
 }
 
 type RAGConfig struct {
-	QueryAliases   map[string][]string `json:"query_aliases"`
-	QueryStopwords []string            `json:"query_stopwords"`
+	QueryAliases           map[string][]string   `json:"query_aliases"`
+	QueryStopwords         []string              `json:"query_stopwords"`
+	TopK                   int                   `json:"top_k"`
+	MaxContextChars        int                   `json:"max_context_chars"`
+	ProximityWindow        int                   `json:"proximity_window"`
+	LowConfidenceThreshold float64               `json:"low_confidence_threshold"`
+	IntentRules            map[string]IntentRule `json:"intent_rules"`
+}
+
+type IntentRule struct {
+	Prefixes []string `json:"prefixes"`
+	Contains []string `json:"contains"`
+	TopK     int      `json:"top_k"`
 }
 
 type ProviderConfig struct {
@@ -153,6 +164,12 @@ func defaults() *Config {
 			MaxPromptCharacters: 96 * 1024,
 			Temperature:         0.2,
 		},
+		RAG: RAGConfig{
+			TopK:                   5,
+			MaxContextChars:        8000,
+			ProximityWindow:        30,
+			LowConfidenceThreshold: 1.2,
+		},
 		Providers: Providers{
 			DefaultTaskProvider: "extractive",
 			OpenAI: ProviderConfig{
@@ -235,6 +252,18 @@ func (c *Config) normalize() {
 	}
 	if c.Inference.MaxPromptCharacters <= 0 {
 		c.Inference.MaxPromptCharacters = 96 * 1024
+	}
+	if c.RAG.TopK <= 0 {
+		c.RAG.TopK = 5
+	}
+	if c.RAG.MaxContextChars <= 0 {
+		c.RAG.MaxContextChars = 8000
+	}
+	if c.RAG.ProximityWindow <= 0 {
+		c.RAG.ProximityWindow = 30
+	}
+	if c.RAG.LowConfidenceThreshold <= 0 {
+		c.RAG.LowConfidenceThreshold = 1.2
 	}
 	c.Log.Level = strings.ToUpper(c.Log.Level)
 }

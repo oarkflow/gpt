@@ -66,3 +66,68 @@ func TestFilterCitationsRanksByAnswerOverlap(t *testing.T) {
 		t.Fatalf("expected right citation, got %#v", citations[0])
 	}
 }
+
+func TestFilterCitationsDoesNotTreatAreasAsArea(t *testing.T) {
+	citations := filterCitations("Area of Nepal", "Area Total 147,516 km.", []domain.Citation{
+		{ChunkID: "wrong", Snippet: "Protected areas of Nepal include national parks."},
+		{ChunkID: "right", Snippet: "Total 147,516 km (56,956 sq mi)."},
+	})
+	if len(citations) == 0 || citations[0].ChunkID != "right" {
+		t.Fatalf("expected area value citation, got %#v", citations)
+	}
+	if len(citations) != 1 {
+		t.Fatalf("expected noisy protected areas citation to be removed, got %#v", citations)
+	}
+}
+
+func TestBuildGroundedPromptIncludesOnlySelectedContextAndRules(t *testing.T) {
+	prompt := buildGroundedPrompt(promptInput{
+		Query:         "Capital of Nepal",
+		Intent:        "factoid",
+		LowConfidence: true,
+		MaxChars:      220,
+		Results: []domain.SearchResult{{
+			Score: 9.2,
+			Chunk: domain.Chunk{
+				ID:       "c1",
+				SourceID: "wiki",
+				Title:    "Nepal / Capital",
+				Text:     "Kathmandu is the capital of Nepal.",
+				Metadata: map[string]string{
+					"section":     "Capital",
+					"ingested_at": "2026-05-03T00:00:00Z",
+				},
+			},
+			Citation: domain.Citation{SourceID: "wiki", Title: "Nepal / Capital", URI: "memory://nepal"},
+		}},
+	})
+	for _, want := range []string{
+		"Answer only from the provided context blocks.",
+		"Retrieval confidence is low",
+		"### CONTEXT BLOCKS",
+		"[wiki] Nepal / Capital",
+		"### USER QUESTION",
+		"Capital of Nepal",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("expected prompt to contain %q, got:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestRetrievalIntentAndLimitUsesOnlyConfiguredRules(t *testing.T) {
+	intent, limit := retrievalIntentAndLimit("Capital of Nepal", &config.Config{RAG: config.RAGConfig{TopK: 7}})
+	if intent != "unknown" || limit != 7 {
+		t.Fatalf("expected no hidden intent classification, got intent=%q limit=%d", intent, limit)
+	}
+	cfg := &config.Config{RAG: config.RAGConfig{
+		TopK: 5,
+		IntentRules: map[string]config.IntentRule{
+			"short_fact": {Prefixes: []string{"capital"}, TopK: 2},
+		},
+	}}
+	intent, limit = retrievalIntentAndLimit("Capital of Nepal", cfg)
+	if intent != "short_fact" || limit != 2 {
+		t.Fatalf("expected configured intent rule, got intent=%q limit=%d", intent, limit)
+	}
+}

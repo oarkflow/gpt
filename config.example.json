@@ -25,6 +25,11 @@
     "context_header": "Retrieved context:"
   },
   "rag": {
+    "top_k": 5,
+    "max_context_chars": 8000,
+    "proximity_window": 30,
+    "low_confidence_threshold": 1.2,
+    "intent_rules": {},
     "query_stopwords": [],
     "query_aliases": {}
   },

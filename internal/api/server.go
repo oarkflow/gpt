@@ -193,6 +193,7 @@ func (s *Server) handleChat(c fiber.Ctx, p principal) error {
 		}},
 		"citations":    resp.Citations,
 		"tool_results": resp.Tools,
+		"usage":        resp.Usage,
 		"api_key":      p.Name,
 		"is_admin":     p.IsAdmin,
 	})
@@ -249,11 +250,12 @@ func (s *Server) handleSearch(c fiber.Ctx, p principal) error {
 	if err := c.Bind().Body(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-	results, err := s.index.Search(c.Context(), req.Query, req.Limit, aclForPrincipal(p))
+	queries := rag.NewSynonymGraph(s.cfg.RAG.QueryAliases, s.cfg.RAG.QueryStopwords).ExpandQueries(req.Query)
+	results, err := s.index.SearchMulti(c.Context(), queries, req.Limit, aclForPrincipal(p))
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-	return c.JSON(fiber.Map{"data": results})
+	return c.JSON(fiber.Map{"data": slimSearchResults(results), "query_count": len(queries)})
 }
 
 func (s *Server) handleIngestFiles(c fiber.Ctx, p principal) error {
@@ -372,6 +374,41 @@ func aclForPrincipal(p principal) []string {
 		return nil
 	}
 	return []string{p.Name}
+}
+
+func slimSearchResults(results []domain.SearchResult) []fiber.Map {
+	out := make([]fiber.Map, 0, len(results))
+	for _, result := range results {
+		out = append(out, fiber.Map{
+			"chunk": fiber.Map{
+				"id":          result.Chunk.ID,
+				"document_id": result.Chunk.DocumentID,
+				"source_id":   result.Chunk.SourceID,
+				"ordinal":     result.Chunk.Ordinal,
+				"title":       result.Chunk.Title,
+				"text":        result.Chunk.Text,
+				"section":     result.Chunk.Section,
+				"entities":    result.Chunk.Entities,
+				"aliases":     result.Chunk.Aliases,
+				"source_url":  result.Chunk.SourceURL,
+				"ingested_at": result.Chunk.IngestedAt,
+				"metadata":    result.Chunk.Metadata,
+			},
+			"score":    result.Score,
+			"citation": result.Citation,
+			"document": fiber.Map{
+				"id":          result.Document.ID,
+				"source_id":   result.Document.SourceID,
+				"uri":         result.Document.URI,
+				"title":       result.Document.Title,
+				"content_sha": result.Document.ContentSHA,
+				"metadata":    result.Document.Metadata,
+				"created_at":  result.Document.CreatedAt,
+				"updated_at":  result.Document.UpdatedAt,
+			},
+		})
+	}
+	return out
 }
 
 func toJSON(v any) string {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -29,7 +30,7 @@ func (p extractiveProvider) Complete(ctx context.Context, req CompletionRequest)
 	}
 	return CompletionResponse{
 		Model:   p.name,
-		Content: extractiveEvidence(query, extractSystemContext(req.Messages)),
+		Content: extractiveEvidence(query, latestUserContent(req.Messages), extractSystemContext(req.Messages)),
 	}, nil
 }
 
@@ -48,26 +49,51 @@ func (p extractiveProvider) Stream(ctx context.Context, req CompletionRequest) (
 	return ch, nil
 }
 
-func extractiveEvidence(query, contextText string) string {
+func extractiveEvidence(query, originalQuery, contextText string) string {
 	contextText = strings.TrimSpace(contextText)
 	if contextText == "" {
-		return ""
+		return "This information was not found in the ingested data."
 	}
 	blocks := contextBlocks(contextText)
 	if len(blocks) == 0 {
-		return compactRunes(contextText, 1200)
+		return "This information was not found in the ingested data."
 	}
-	queryTokens := weightedTokenSet(query)
-	best := blocks[0]
-	bestScore := -1.0
+	rawQueryTokens := rawTokens(query)
+
+	// Score all blocks and sort by score descending.
+	type scored struct {
+		block evidenceBlock
+		score float64
+	}
+	var candidates []scored
 	for _, block := range blocks {
-		score := overlapScore(queryTokens, tokenSet(block.ScoreText))
-		if score > bestScore {
-			best = block
-			bestScore = score
+		score := overlapScore(rawQueryTokens, tokenSet(block.ScoreText))
+		if score <= 0 {
+			continue
 		}
+		// Deprioritize trivially short blocks (navigation/metadata residue).
+		if len(strings.Fields(block.Text)) < 5 {
+			score *= 0.3
+		}
+		candidates = append(candidates, scored{block: block, score: score})
 	}
-	return compactRunes(bestSpan(queryTokens, best.Text), 1200)
+	if len(candidates) == 0 {
+		return "This information was not found in the ingested data."
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].score > candidates[j].score })
+
+	// Try each candidate until one passes the overlap check.
+	for _, c := range candidates {
+		if !hasEnoughMeaningfulOverlap(query, originalQuery, c.block.ScoreText) {
+			continue
+		}
+		text := c.block.Text
+		if len([]rune(text)) > 600 {
+			text = bestSpan(rawQueryTokens, originalQuery, text)
+		}
+		return compactRunes(text, 1200)
+	}
+	return "This information was not found in the ingested data."
 }
 
 type evidenceBlock struct {
@@ -76,6 +102,7 @@ type evidenceBlock struct {
 }
 
 func contextBlocks(input string) []evidenceBlock {
+	input = extractContextBlockSection(input)
 	raw := strings.Split(input, "\n\n")
 	blocks := make([]evidenceBlock, 0, len(raw))
 	for _, block := range raw {
@@ -83,13 +110,25 @@ func contextBlocks(input string) []evidenceBlock {
 		block = referenceMarkerPattern.ReplaceAllString(block, " ")
 		block = stripLeadingReferenceResidue(block)
 		block = strings.Join(strings.Fields(block), " ")
-		if block != "" {
-			scoreText = referenceMarkerPattern.ReplaceAllString(scoreText, " ")
-			scoreText = strings.Join(strings.Fields(scoreText), " ")
-			blocks = append(blocks, evidenceBlock{Text: block, ScoreText: scoreText})
+		if block == "" {
+			continue
 		}
+		scoreText = referenceMarkerPattern.ReplaceAllString(scoreText, " ")
+		scoreText = strings.Join(strings.Fields(scoreText), " ")
+		blocks = append(blocks, evidenceBlock{Text: block, ScoreText: scoreText})
 	}
 	return blocks
+}
+
+func extractContextBlockSection(input string) string {
+	if idx := strings.Index(input, "### CONTEXT BLOCKS"); idx >= 0 {
+		input = input[idx+len("### CONTEXT BLOCKS"):]
+		if end := strings.Index(input, "### USER QUESTION"); end >= 0 {
+			input = input[:end]
+		}
+		return strings.TrimSpace(input)
+	}
+	return input
 }
 
 func stripContextHeader(block string) (string, string) {
@@ -99,15 +138,33 @@ func stripContextHeader(block string) (string, string) {
 	}
 	first := strings.TrimSpace(lines[0])
 	if strings.HasPrefix(first, "[") && strings.Contains(first, "]") {
-		body := strings.Join(lines[1:], "\n")
+		body := stripBlockMetadata(lines[1:])
 		section, subject := evidenceFields(first)
 		if section == "" {
 			return body, body
 		}
 		signal := sectionSignal(section, subject)
-		return section + "\n" + body, body + " " + strings.Repeat(signal+" ", 32)
+		scoreSignal := strings.Repeat(signal+" ", 32) + " " + strings.Repeat(subject+" ", 32)
+		return section + "\n" + body, body + " " + scoreSignal
 	}
 	return block, block
+}
+
+func stripBlockMetadata(lines []string) string {
+	var body []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Section:") ||
+			strings.HasPrefix(trimmed, "URL:") ||
+			strings.HasPrefix(trimmed, "IngestedAt:") ||
+			strings.HasPrefix(trimmed, "Score:") ||
+			strings.HasPrefix(trimmed, "Intent:") ||
+			strings.HasPrefix(trimmed, "Selected chunks:") {
+			continue
+		}
+		body = append(body, line)
+	}
+	return strings.Join(body, "\n")
 }
 
 func evidenceFields(line string) (string, string) {
@@ -212,12 +269,93 @@ func weightedTokenSet(input string) map[string]float64 {
 	weights := map[string]float64{}
 	for _, token := range raw {
 		for _, variant := range tokenVariants(token) {
+			if extractiveStopword(variant) {
+				continue
+			}
 			if weights[variant] == 0 {
 				weights[variant] = 1
 			}
 		}
 	}
 	return weights
+}
+
+func hasEnoughMeaningfulOverlap(query, originalQuery, evidence string) bool {
+	queryTokens := meaningfulTokenSet(query)
+	if len(queryTokens) == 0 {
+		return true
+	}
+	evidenceTokens := tokenSet(evidence)
+	
+	// Only apply strict relation rules to the original user query, 
+	// preventing synonym expansions from triggering false requirements.
+	originalTokens := meaningfulTokenSet(originalQuery)
+	if missesRequiredRelation(originalTokens, evidenceTokens) {
+		return false
+	}
+	hits := 0
+	for token := range queryTokens {
+		if evidenceTokens[token] > 0 {
+			hits++
+		}
+	}
+	if len(queryTokens) > 6 {
+		return hits >= 2
+	}
+	return hits >= 1
+}
+
+func meaningfulTokenSet(input string) map[string]bool {
+	out := map[string]bool{}
+	for _, token := range rawTokens(input) {
+		for _, variant := range tokenVariants(token) {
+			if extractiveStopword(variant) {
+				continue
+			}
+			out[variant] = true
+		}
+	}
+	return out
+}
+
+func extractiveStopword(token string) bool {
+	switch token {
+	case "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
+		"give", "has", "have", "how", "in", "into", "is", "it", "of", "on",
+		"or", "show", "that", "the", "their", "them", "there", "these", "this",
+		"those", "to", "was", "were", "what", "when", "where", "which", "who",
+		"with", "without", "page", "article", "source", "data", "information":
+		return true
+	default:
+		return false
+	}
+}
+
+func missesRequiredRelation(queryTokens map[string]bool, evidenceTokens map[string]float64) bool {
+	hasRequired := false
+	matchedRequired := false
+	for token := range queryTokens {
+		if !requiredRelationToken(token) {
+			continue
+		}
+		hasRequired = true
+		if evidenceTokens[token] > 0 {
+			matchedRequired = true
+		}
+	}
+	return hasRequired && !matchedRequired
+}
+
+func requiredRelationToken(token string) bool {
+	switch token {
+	case "area", "border", "borders", "bordered", "bordering", "bord",
+		"capital", "capit", "population", "popul", "province", "provinces",
+		"provinc", "provin", "leader", "lead", "minister", "president",
+		"currency", "language", "religion", "density", "elevation":
+		return true
+	default:
+		return false
+	}
 }
 
 func rawTokens(input string) []string {
@@ -253,23 +391,34 @@ func tokenVariants(token string) []string {
 		if suffix == "ies" || suffix == "ied" {
 			stem += "y"
 		}
+		if (suffix == "s" || suffix == "es") && utf8.RuneCountInString(stem) <= 4 {
+			continue
+		}
 		add(stem)
 	}
 	return out
 }
 
-func bestSpan(queryTokens map[string]float64, block string) string {
+func bestSpan(rawQueryTokens []string, originalQuery, block string) string {
 	spans := splitSpans(block)
 	if len(spans) == 0 {
 		return block
 	}
+	originalTokens := meaningfulTokenSet(originalQuery)
 	best := spans[0]
 	bestScore := -1.0
 	for _, span := range spans {
-		span = strings.Join(strings.Fields(stripLeadingReferenceResidue(referenceMarkerPattern.ReplaceAllString(span, " "))), " ")
-		score := overlapScore(queryTokens, tokenSet(span))
+		spanText := strings.Join(strings.Fields(stripLeadingReferenceResidue(referenceMarkerPattern.ReplaceAllString(span, " "))), " ")
+		spanTokens := tokenSet(spanText)
+		score := overlapScore(rawQueryTokens, spanTokens)
+		
+		// Heavily penalize spans that miss a required relation
+		if missesRequiredRelation(originalTokens, spanTokens) {
+			score *= 0.1
+		}
+		
 		if score > bestScore {
-			best = span
+			best = spanText
 			bestScore = score
 		}
 	}
@@ -277,7 +426,7 @@ func bestSpan(queryTokens map[string]float64, block string) string {
 }
 
 func splitSpans(input string) []string {
-	var spans []string
+	var sentences []string
 	start := 0
 	for idx, r := range input {
 		if r != '.' && r != '?' && r != '!' && r != '\n' {
@@ -288,15 +437,28 @@ func splitSpans(input string) []string {
 		}
 		span := strings.TrimSpace(input[start : idx+utf8.RuneLen(r)])
 		if span != "" {
-			spans = append(spans, span)
+			sentences = append(sentences, span)
 		}
 		start = idx + utf8.RuneLen(r)
 	}
 	if start < len(input) {
 		span := strings.TrimSpace(input[start:])
 		if span != "" {
-			spans = append(spans, span)
+			sentences = append(sentences, span)
 		}
+	}
+	if len(sentences) == 0 {
+		return nil
+	}
+	
+	// Create sliding windows of 2 sentences to preserve context
+	var spans []string
+	for i := 0; i < len(sentences); i++ {
+		span := sentences[i]
+		if i+1 < len(sentences) {
+			span += " " + sentences[i+1]
+		}
+		spans = append(spans, span)
 	}
 	return spans
 }
@@ -308,14 +470,48 @@ func isDecimalPoint(input string, idx int) bool {
 	return input[idx-1] >= '0' && input[idx-1] <= '9' && input[idx+1] >= '0' && input[idx+1] <= '9'
 }
 
-func overlapScore(a, b map[string]float64) float64 {
-	if len(a) == 0 || len(b) == 0 {
+func overlapScore(rawQueryTokens []string, b map[string]float64) float64 {
+	if len(rawQueryTokens) == 0 || len(b) == 0 {
 		return 0
 	}
 	score := 0.0
-	for token, weight := range a {
-		if count := b[token]; count > 0 {
-			score += weight * math.Log1p(count)
+	seen := map[string]bool{}
+	for _, token := range rawQueryTokens {
+		variants := tokenVariants(token)
+
+		isStopword := false
+		for _, variant := range variants {
+			if extractiveStopword(variant) {
+				isStopword = true
+				break
+			}
+		}
+		if isStopword {
+			continue
+		}
+
+		maxCount := 0.0
+		for _, variant := range variants {
+			if count := b[variant]; count > maxCount {
+				maxCount = count
+			}
+		}
+
+		if len(variants) > 0 {
+			canonical := variants[0]
+			for _, v := range variants {
+				if len(v) < len(canonical) {
+					canonical = v
+				}
+			}
+			if seen[canonical] {
+				continue
+			}
+			seen[canonical] = true
+		}
+
+		if maxCount > 0 {
+			score += math.Log1p(maxCount)
 		}
 	}
 	return score
@@ -345,6 +541,9 @@ func extractSystemContext(messages []domain.Message) string {
 		}
 		if idx := strings.Index(msg.Content, "Context:\n"); idx >= 0 {
 			return msg.Content[idx+len("Context:\n"):]
+		}
+		if strings.Contains(msg.Content, "### CONTEXT BLOCKS") {
+			return msg.Content
 		}
 		return msg.Content
 	}

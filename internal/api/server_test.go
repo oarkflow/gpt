@@ -54,6 +54,39 @@ func TestOpenAICompatibleModelsAndSearch(t *testing.T) {
 	if len(payload.Data) == 0 || payload.Data[0].Citation.SourceID != "wiki" {
 		t.Fatalf("expected wiki citation, got %#v", payload.Data)
 	}
+	if payload.Data[0].Document.Content != "" {
+		t.Fatalf("expected slim search document without content, got %q", payload.Data[0].Document.Content)
+	}
+}
+
+func TestChatReturnsTokenUsage(t *testing.T) {
+	server := testServer(t)
+	body := bytes.NewBufferString(`{"model":"local-gguf","messages":[{"role":"user","content":"Capital of Nepal"}],"stream":false}`)
+	req, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions", body)
+	req.Header.Set("Authorization", "Bearer dev-user-key")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := server.app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected chat 200, got %d", resp.StatusCode)
+	}
+	var payload struct {
+		Usage session.Usage `json:"usage"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Usage.InputTokens == 0 || payload.Usage.ContextTokens == 0 || payload.Usage.OutputTokens == 0 {
+		t.Fatalf("expected input/context/output token usage, got %#v", payload.Usage)
+	}
+	if len(payload.Usage.RetrievedSources) == 0 || payload.Usage.RetrievedSources[0] != "wiki" {
+		t.Fatalf("expected retrieved source usage, got %#v", payload.Usage)
+	}
+	if payload.Usage.Intent != "unknown" || payload.Usage.RetrievalConfidence <= 0 {
+		t.Fatalf("expected intent and confidence usage, got %#v", payload.Usage)
+	}
 }
 
 func TestIngestVendorsRequiresAuth(t *testing.T) {

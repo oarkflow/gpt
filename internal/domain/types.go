@@ -22,6 +22,11 @@ type Chunk struct {
 	Ordinal    int               `json:"ordinal"`
 	Title      string            `json:"title"`
 	Text       string            `json:"text"`
+	Section    string            `json:"section,omitempty"`
+	Entities   []string          `json:"entities,omitempty"`
+	Aliases    []string          `json:"aliases,omitempty"`
+	SourceURL  string            `json:"source_url,omitempty"`
+	IngestedAt time.Time         `json:"ingested_at,omitempty"`
 	ACL        []string          `json:"acl"`
 	Metadata   map[string]string `json:"metadata"`
 }

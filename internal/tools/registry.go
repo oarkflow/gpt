@@ -33,7 +33,8 @@ func NewRegistry(index *rag.Index, meta *storage.SQLiteStore, cfg *config.Config
 		Schema:      map[string]any{"type": "object", "required": []string{"query"}},
 		Run: func(ctx context.Context, args map[string]any) (domain.ToolResult, error) {
 			query, _ := args["query"].(string)
-			results, err := index.Search(ctx, query, 5, nil)
+			queries := rag.NewSynonymGraph(cfg.RAG.QueryAliases, cfg.RAG.QueryStopwords).ExpandQueries(query)
+			results, err := index.SearchMulti(ctx, queries, 5, nil)
 			return domain.ToolResult{Name: "search_index", Output: results}, err
 		},
 	})
