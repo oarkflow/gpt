@@ -48,6 +48,11 @@ type Stats struct {
 	SegmentBytes int64 `json:"segment_bytes"`
 }
 
+type ReloadSnapshot struct {
+	SegmentModTime time.Time `json:"segment_mod_time"`
+	MarkerModTime  time.Time `json:"marker_mod_time"`
+}
+
 type scoreRow struct {
 	id    string
 	score float64
@@ -82,6 +87,14 @@ func NewIndex(opts Options) (*Index, error) {
 	return idx, nil
 }
 
+func (i *Index) SegmentPath() string {
+	return i.segmentPath
+}
+
+func (i *Index) ReloadMarkerPath() string {
+	return filepath.Join(i.dataDir, "reload.marker")
+}
+
 func (i *Index) AddDocument(ctx context.Context, doc domain.Document) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -112,7 +125,10 @@ func (i *Index) AddDocument(ctx context.Context, doc domain.Document) error {
 			}
 		}
 	}
-	return i.appendSegment(ctx, doc, chunks)
+	if err := i.appendSegment(ctx, doc, chunks); err != nil {
+		return err
+	}
+	return i.touchReloadMarker()
 }
 
 func (i *Index) Search(ctx context.Context, query string, limit int, acl []string) ([]domain.SearchResult, error) {
@@ -473,7 +489,7 @@ func (i *Index) Rebuild(ctx context.Context) error {
 	_ = os.Remove(i.segmentPath)
 	i.mu.Unlock()
 	if i.docStore == nil {
-		return nil
+		return i.touchReloadMarker()
 	}
 	docs, err := i.docStore.ListLatest()
 	if err != nil {
@@ -487,7 +503,56 @@ func (i *Index) Rebuild(ctx context.Context) error {
 			return err
 		}
 	}
+	return i.touchReloadMarker()
+}
+
+func (i *Index) Reload(ctx context.Context) error {
+	docs := map[string]domain.Document{}
+	chunks := map[string]domain.Chunk{}
+	postings := map[string]map[string]int{}
+	docFreq := map[string]int{}
+	if err := i.loadInto(docs, chunks, postings, docFreq); err != nil {
+		return err
+	}
+	i.mu.Lock()
+	i.docs = docs
+	i.chunks = chunks
+	i.postings = postings
+	i.docFreq = docFreq
+	i.mu.Unlock()
+	_ = ctx
 	return nil
+}
+
+func (i *Index) ReloadSnapshot() ReloadSnapshot {
+	var snap ReloadSnapshot
+	if info, err := os.Stat(i.segmentPath); err == nil {
+		snap.SegmentModTime = info.ModTime()
+	}
+	if info, err := os.Stat(i.ReloadMarkerPath()); err == nil {
+		snap.MarkerModTime = info.ModTime()
+	}
+	return snap
+}
+
+func (i *Index) touchReloadMarker() error {
+	if err := os.MkdirAll(i.dataDir, 0o755); err != nil {
+		return err
+	}
+	path := i.ReloadMarkerPath()
+	now := time.Now()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(f, "%s\n", now.UTC().Format(time.RFC3339Nano)); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Chtimes(path, now, now)
 }
 
 func (i *Index) Compact(ctx context.Context) error {
@@ -564,6 +629,10 @@ func (i *Index) appendSegment(ctx context.Context, doc domain.Document, chunks [
 }
 
 func (i *Index) load() error {
+	return i.loadInto(i.docs, i.chunks, i.postings, i.docFreq)
+}
+
+func (i *Index) loadInto(docs map[string]domain.Document, chunks map[string]domain.Chunk, postings map[string]map[string]int, docFreq map[string]int) error {
 	f, err := os.Open(i.segmentPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -582,17 +651,17 @@ func (i *Index) load() error {
 		if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
 			return err
 		}
-		i.docs[row.Document.ID] = row.Document
+		docs[row.Document.ID] = row.Document
 		for _, chunk := range row.Chunks {
-			i.chunks[chunk.ID] = chunk
+			chunks[chunk.ID] = chunk
 			seen := map[string]bool{}
 			for _, tok := range tokenize(indexableChunkText(chunk, i.synonyms)) {
-				if i.postings[tok] == nil {
-					i.postings[tok] = map[string]int{}
+				if postings[tok] == nil {
+					postings[tok] = map[string]int{}
 				}
-				i.postings[tok][chunk.ID]++
+				postings[tok][chunk.ID]++
 				if !seen[tok] {
-					i.docFreq[tok]++
+					docFreq[tok]++
 					seen[tok] = true
 				}
 			}

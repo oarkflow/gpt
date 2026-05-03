@@ -29,6 +29,8 @@ type ServerConfig struct {
 	WriteTimeout   time.Duration `json:"write_timeout"`
 	ShutdownWait   time.Duration `json:"shutdown_wait"`
 	MaxRequestBody int64         `json:"max_request_body"`
+	AutoReload     bool          `json:"auto_reload"`
+	ReloadInterval time.Duration `json:"reload_interval"`
 }
 
 type LogConfig struct {
@@ -67,6 +69,12 @@ type PromptConfig struct {
 type RAGConfig struct {
 	QueryAliases           map[string][]string   `json:"query_aliases"`
 	QueryStopwords         []string              `json:"query_stopwords"`
+	AnswerAliases          map[string][]string   `json:"answer_aliases"`
+	AnswerStopwords        []string              `json:"answer_stopwords"`
+	AnswerJudgeProvider    string                `json:"answer_judge_provider"`
+	AnswerJudgeMode        string                `json:"answer_judge_mode"`
+	MaxEvidenceLoops       int                   `json:"max_evidence_loops"`
+	CandidateSentenceLimit int                   `json:"candidate_sentence_limit"`
 	TopK                   int                   `json:"top_k"`
 	MaxContextChars        int                   `json:"max_context_chars"`
 	ProximityWindow        int                   `json:"proximity_window"`
@@ -75,9 +83,11 @@ type RAGConfig struct {
 }
 
 type IntentRule struct {
-	Prefixes []string `json:"prefixes"`
-	Contains []string `json:"contains"`
-	TopK     int      `json:"top_k"`
+	Prefixes        []string `json:"prefixes"`
+	Contains        []string `json:"contains"`
+	TopK            int      `json:"top_k"`
+	AnswerType      string   `json:"answer_type"`
+	FallbackQueries []string `json:"fallback_queries"`
 }
 
 type ProviderConfig struct {
@@ -147,6 +157,8 @@ func defaults() *Config {
 			WriteTimeout:   2 * time.Minute,
 			ShutdownWait:   10 * time.Second,
 			MaxRequestBody: 10 << 20,
+			AutoReload:     true,
+			ReloadInterval: 2 * time.Second,
 		},
 		Log: LogConfig{Level: "INFO"},
 		Storage: StorageConfig{
@@ -169,6 +181,8 @@ func defaults() *Config {
 			MaxContextChars:        8000,
 			ProximityWindow:        30,
 			LowConfidenceThreshold: 1.2,
+			MaxEvidenceLoops:       2,
+			CandidateSentenceLimit: 32,
 		},
 		Providers: Providers{
 			DefaultTaskProvider: "extractive",
@@ -186,6 +200,10 @@ func defaults() *Config {
 				Timeout: time.Minute,
 			},
 		},
+		Security: SecurityConfig{
+			BootstrapAPIKey: "dev-user-key",
+			AdminAPIKey:     "dev-admin-key",
+		},
 	}
 }
 
@@ -195,6 +213,9 @@ func applyEnv(c *Config) {
 	}
 	if v := os.Getenv("GPT_STORAGE_ROOT"); v != "" {
 		c.Storage.Root = v
+		c.Storage.SQLitePath = filepath.Join(v, "meta.db")
+		c.Storage.IndexDir = filepath.Join(v, "index")
+		c.Storage.DocumentsDir = filepath.Join(v, "documents")
 	}
 	if v := os.Getenv("OPENAI_API_KEY"); v != "" {
 		c.Providers.OpenAI.APIKey = v
@@ -253,6 +274,9 @@ func (c *Config) normalize() {
 	if c.Inference.MaxPromptCharacters <= 0 {
 		c.Inference.MaxPromptCharacters = 96 * 1024
 	}
+	if c.Server.ReloadInterval <= 0 {
+		c.Server.ReloadInterval = 2 * time.Second
+	}
 	if c.RAG.TopK <= 0 {
 		c.RAG.TopK = 5
 	}
@@ -264,6 +288,25 @@ func (c *Config) normalize() {
 	}
 	if c.RAG.LowConfidenceThreshold <= 0 {
 		c.RAG.LowConfidenceThreshold = 1.2
+	}
+	if c.RAG.MaxEvidenceLoops <= 0 {
+		c.RAG.MaxEvidenceLoops = 2
+	}
+	if c.RAG.CandidateSentenceLimit <= 0 {
+		c.RAG.CandidateSentenceLimit = 32
+	}
+	c.RAG.AnswerJudgeMode = strings.ToLower(strings.TrimSpace(c.RAG.AnswerJudgeMode))
+	if c.RAG.AnswerJudgeMode == "" {
+		if strings.TrimSpace(c.RAG.AnswerJudgeProvider) != "" {
+			c.RAG.AnswerJudgeMode = "ambiguous"
+		} else {
+			c.RAG.AnswerJudgeMode = "off"
+		}
+	}
+	switch c.RAG.AnswerJudgeMode {
+	case "off", "ambiguous", "always":
+	default:
+		c.RAG.AnswerJudgeMode = "off"
 	}
 	c.Log.Level = strings.ToUpper(c.Log.Level)
 }

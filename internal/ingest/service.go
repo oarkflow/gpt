@@ -9,8 +9,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -100,7 +102,64 @@ func (s *Service) SyncSource(ctx context.Context, sourceID string) error {
 			Options:    src.Options,
 		})
 	}
-	return fmt.Errorf("source %q not found", sourceID)
+	src, err := s.metaStore.LoadSource(ctx, sourceID)
+	if err != nil {
+		if err == storage.ErrNotFound {
+			return fmt.Errorf("source %q not found", sourceID)
+		}
+		return err
+	}
+	return s.SyncAdhocSource(ctx, sourceConfigFromDomain(src))
+}
+
+func (s *Service) SyncAdhocSource(ctx context.Context, src config.SourceConfig) error {
+	normalized, err := NormalizeAdhocSource(src)
+	if err != nil {
+		return err
+	}
+	connector, err := s.connectorFor(normalized)
+	if err != nil {
+		return err
+	}
+	if err := s.metaStore.UpsertSource(ctx, domain.Source{
+		ID:       normalized.ID,
+		Kind:     normalized.Kind,
+		Location: normalized.Location,
+		Status:   "syncing",
+		Options:  normalized.Options,
+	}); err != nil {
+		return err
+	}
+	docs, errs := connector.Stream(ctx)
+	for docs != nil || errs != nil {
+		select {
+		case doc, ok := <-docs:
+			if !ok {
+				docs = nil
+				continue
+			}
+			if err := s.index.AddDocument(ctx, doc); err != nil {
+				return err
+			}
+		case err, ok := <-errs:
+			if !ok {
+				errs = nil
+				continue
+			}
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	now := time.Now().UTC()
+	return s.metaStore.UpsertSource(ctx, domain.Source{
+		ID:         normalized.ID,
+		Kind:       normalized.Kind,
+		Location:   normalized.Location,
+		Status:     "ready",
+		LastSyncAt: &now,
+		Options:    normalized.Options,
+	})
 }
 
 func (s *Service) SyncAll(ctx context.Context) error {
@@ -122,6 +181,71 @@ func (s *Service) ListSources(ctx context.Context) ([]domain.Source, error) {
 		}
 	}
 	return s.metaStore.ListSources(ctx)
+}
+
+func NormalizeAdhocSource(src config.SourceConfig) (config.SourceConfig, error) {
+	src.Location = strings.TrimSpace(src.Location)
+	src.Kind = strings.TrimSpace(strings.ToLower(src.Kind))
+	src.ID = strings.TrimSpace(src.ID)
+	if src.Location == "" {
+		return src, fmt.Errorf("source location is required")
+	}
+	if src.Kind == "" {
+		kind, err := InferSourceKind(src.Location)
+		if err != nil {
+			return src, err
+		}
+		src.Kind = kind
+	}
+	if src.ID == "" {
+		src.ID = StableSourceID(src.Kind, src.Location)
+	}
+	if src.Options == nil {
+		src.Options = map[string]string{}
+	}
+	if strings.TrimSpace(src.Options["acl"]) == "" {
+		src.Options["acl"] = "default,admin"
+	}
+	src.Enabled = true
+	return src, nil
+}
+
+func InferSourceKind(location string) (string, error) {
+	location = strings.TrimSpace(location)
+	if parsed, err := url.Parse(location); err == nil {
+		switch strings.ToLower(parsed.Scheme) {
+		case "http", "https":
+			return "http", nil
+		}
+	}
+	if _, err := os.Stat(location); err == nil {
+		return "file", nil
+	}
+	return "", fmt.Errorf("could not infer source kind for %q; pass -kind", location)
+}
+
+func StableSourceID(kind, location string) string {
+	raw := strings.ToLower(strings.TrimSpace(kind + "-" + location))
+	if parsed, err := url.Parse(strings.TrimSpace(location)); err == nil && parsed.Host != "" {
+		raw = strings.ToLower(strings.TrimSpace(kind + "-" + parsed.Host + "-" + strings.Trim(parsed.Path, "/")))
+	}
+	raw = strings.Trim(sourceIDSanitizer.ReplaceAllString(raw, "-"), "-")
+	if raw == "" {
+		return "source"
+	}
+	return raw
+}
+
+var sourceIDSanitizer = regexp.MustCompile(`[^a-z0-9]+`)
+
+func sourceConfigFromDomain(src domain.Source) config.SourceConfig {
+	return config.SourceConfig{
+		ID:       src.ID,
+		Kind:     src.Kind,
+		Location: src.Location,
+		Enabled:  true,
+		Options:  src.Options,
+	}
 }
 
 func (s *Service) Vendors() []Vendor {

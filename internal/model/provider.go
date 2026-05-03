@@ -20,6 +20,7 @@ type CompletionRequest struct {
 	Provider    string           `json:"provider,omitempty"`
 	Model       string           `json:"model"`
 	Query       string           `json:"query,omitempty"`
+	AnswerQuery string           `json:"answer_query,omitempty"`
 	Messages    []domain.Message `json:"messages"`
 	MaxTokens   int              `json:"max_tokens"`
 	Stream      bool             `json:"stream"`

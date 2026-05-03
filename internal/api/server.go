@@ -36,16 +36,17 @@ type Options struct {
 }
 
 type Server struct {
-	cfg       *config.Config
-	logger    *slog.Logger
-	chat      *session.Service
-	index     *rag.Index
-	ingestor  *ingest.Service
-	auth      *security.AuthStore
-	providers *model.Registry
-	inference *inference.Engine
-	app       *fiber.App
-	sseHub    *oarksse.Hub
+	cfg            *config.Config
+	logger         *slog.Logger
+	chat           *session.Service
+	index          *rag.Index
+	ingestor       *ingest.Service
+	auth           *security.AuthStore
+	providers      *model.Registry
+	inference      *inference.Engine
+	app            *fiber.App
+	sseHub         *oarksse.Hub
+	reloadSnapshot rag.ReloadSnapshot
 }
 
 type principal struct {
@@ -110,6 +111,10 @@ func New(opts Options) *Server {
 
 func (s *Server) Run(ctx context.Context) error {
 	errCh := make(chan error, 1)
+	if s.cfg.Server.AutoReload {
+		s.reloadSnapshot = s.index.ReloadSnapshot()
+		go s.watchIndexReload(ctx)
+	}
 	go func() {
 		if err := s.app.Listen(s.cfg.Server.Addr); err != nil {
 			errCh <- err
@@ -125,6 +130,37 @@ func (s *Server) Run(ctx context.Context) error {
 	case err := <-errCh:
 		return err
 	}
+}
+
+func (s *Server) watchIndexReload(ctx context.Context) {
+	interval := s.cfg.Server.ReloadInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			snap := s.index.ReloadSnapshot()
+			if !reloadChanged(s.reloadSnapshot, snap) {
+				continue
+			}
+			if err := s.index.Reload(ctx); err != nil {
+				s.logger.Error("index auto reload failed", "error", err)
+				continue
+			}
+			s.reloadSnapshot = snap
+			stats := s.index.Stats()
+			s.logger.Info("index auto reloaded", "documents", stats.Documents, "chunks", stats.Chunks, "terms", stats.Terms)
+		}
+	}
+}
+
+func reloadChanged(prev, next rag.ReloadSnapshot) bool {
+	return !prev.SegmentModTime.Equal(next.SegmentModTime) || !prev.MarkerModTime.Equal(next.MarkerModTime)
 }
 
 func (s *Server) Doctor(ctx context.Context) error {
@@ -264,15 +300,34 @@ func (s *Server) handleIngestFiles(c fiber.Ctx, p principal) error {
 
 func (s *Server) handleIngestSource(c fiber.Ctx, p principal) error {
 	var req struct {
-		SourceID string `json:"source_id"`
+		SourceID string            `json:"source_id"`
+		ID       string            `json:"id"`
+		Kind     string            `json:"kind"`
+		Location string            `json:"location"`
+		Options  map[string]string `json:"options"`
 	}
 	if err := c.Bind().Body(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
+	if strings.TrimSpace(req.Location) != "" {
+		src, err := ingest.NormalizeAdhocSource(config.SourceConfig{
+			ID:       req.ID,
+			Kind:     req.Kind,
+			Location: req.Location,
+			Options:  req.Options,
+		})
+		if err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		}
+		if err := s.ingestor.SyncAdhocSource(c.Context(), src); err != nil {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.JSON(fiber.Map{"ok": true, "source_id": src.ID})
+	}
 	if err := s.ingestor.SyncSource(c.Context(), req.SourceID); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-	return c.JSON(fiber.Map{"ok": true})
+	return c.JSON(fiber.Map{"ok": true, "source_id": req.SourceID})
 }
 
 func (s *Server) handleSources(c fiber.Ctx, p principal) error {
@@ -332,6 +387,7 @@ func (s *Server) handleReindex(c fiber.Ctx, p principal) error {
 	if err := s.index.Rebuild(c.Context()); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}
+	s.reloadSnapshot = s.index.ReloadSnapshot()
 	return c.JSON(fiber.Map{"ok": true})
 }
 
@@ -339,6 +395,7 @@ func (s *Server) handleCompactIndex(c fiber.Ctx, p principal) error {
 	if err := s.index.Compact(c.Context()); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}
+	s.reloadSnapshot = s.index.ReloadSnapshot()
 	return c.JSON(fiber.Map{"ok": true, "stats": s.index.Stats()})
 }
 
@@ -350,6 +407,7 @@ func (s *Server) handleConnectorSync(c fiber.Ctx, p principal) error {
 	if err := s.ingestor.SyncSource(c.Context(), id); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
+	s.reloadSnapshot = s.index.ReloadSnapshot()
 	return c.JSON(fiber.Map{"ok": true, "source_id": id})
 }
 

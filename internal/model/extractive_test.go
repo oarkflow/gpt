@@ -206,6 +206,23 @@ func TestExtractiveProviderRequiresMeaningfulOverlapForMultiTermQuery(t *testing
 	}
 }
 
+func TestExtractiveProviderDoesNotAnswerSpecificQuestionFromEntityOnlyOverlap(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query: "Favourite food in Nepal?",
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[wiki] Nepal / Ancient Nepal\nSection: Ancient Nepal\nURL: memory://nepal\nScore: 15.0000\nThe oldest discovered archaeological evidence of human settlements in Nepal dates to around the same time.\n\n### USER QUESTION\nFavourite food in Nepal?\n\n### ANSWER\n"},
+			{Role: "user", Content: "Favourite food in Nepal?"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content != "This information was not found in the ingested data." {
+		t.Fatalf("expected not found for entity-only overlap, got %q", resp.Content)
+	}
+}
+
 func TestExtractiveProviderParsesGroundedPromptContextOnly(t *testing.T) {
 	provider := NewExtractiveProvider("extractive")
 	resp, err := provider.Complete(context.Background(), CompletionRequest{
@@ -223,5 +240,100 @@ func TestExtractiveProviderParsesGroundedPromptContextOnly(t *testing.T) {
 	}
 	if strings.Contains(resp.Content, "Do not copy") {
 		t.Fatalf("expected answer delimiter to be ignored, got %q", resp.Content)
+	}
+}
+
+func TestExtractiveProviderAnswersSupportedNeighborYesNoQuestion(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query:       "india neighbor county country nepal neighbour border",
+		AnswerQuery: "india neighbor nepal neighbour border",
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[wiki] Nepal / Foreign relations\nSection: Foreign relations\nURL: memory://nepal\nScore: 16.0000\nNepal pursues a policy of balanced relations with the two giant immediate neighbours, India and China; the 1950 Treaty of Peace and Friendship with India provides for a much closer relationship. Nepal and India share an open border with free movement of people.\n\n### USER QUESTION\nIs India a neighbor county of Nepal?\n\n### ANSWER\n"},
+			{Role: "user", Content: "Is India a neighbor county of Nepal?"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(resp.Content, "Yes. ") {
+		t.Fatalf("expected direct yes answer, got %q", resp.Content)
+	}
+	if !strings.Contains(resp.Content, "Nepal and India share an open border") {
+		t.Fatalf("expected grounded evidence in answer, got %q", resp.Content)
+	}
+}
+
+func TestExtractiveProviderDoesNotNegateYesNoFromUnrelatedWithout(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query:       "india neighbor county country nepal neighbour border",
+		AnswerQuery: "india neighbor nepal neighbour border",
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[wiki] Nepal / China relations\nSection: China relations\nURL: memory://nepal\nScore: 30.0000\nCitizens of both countries can cross the border and travel as far as 30 km without a visa. China is viewed favourably in Nepal owing to the absence of any border disputes or serious interference in internal politics, coupled with aid during emergencies; favourability increased after China helped Nepal during the blockade imposed by India.\n\n[wiki] Nepal / India relations\nSection: India relations\nURL: memory://nepal\nScore: 12.0000\nNepal and India share an open border with free movement of people, religious, cultural and marital ties.\n\n### USER QUESTION\nIs India a neighbor county of Nepal?\n\n### ANSWER\n"},
+			{Role: "user", Content: "Is India a neighbor county of Nepal?"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(resp.Content, "No. ") {
+		t.Fatalf("expected no unrelated negation, got %q", resp.Content)
+	}
+	if !strings.HasPrefix(resp.Content, "Yes. ") || !strings.Contains(resp.Content, "Nepal and India share an open border") {
+		t.Fatalf("expected direct nearby evidence, got %q", resp.Content)
+	}
+}
+
+func TestExtractiveProviderDoesNotTreatEmbeddedProperNameAsEntityAnswer(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query:       "india neighbor county country nepal neighbour border",
+		AnswerQuery: "india neighbor nepal neighbour border",
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[wiki] Nepal / History\nSection: History\nURL: memory://nepal\nScore: 30.0000\nThe rivalry between the Kingdom of Nepal and the East India Company over the control of states bordering Nepal eventually led to war.\n\n[wiki] Nepal / India relations\nSection: India relations\nURL: memory://nepal\nScore: 12.0000\nNepal and India share an open border with free movement of people.\n\n### USER QUESTION\nIs India a neighbor county of Nepal?\n\n### ANSWER\n"},
+			{Role: "user", Content: "Is India a neighbor county of Nepal?"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(resp.Content, "Yes. ") || strings.Contains(resp.Content, "East India Company") {
+		t.Fatalf("expected country entity evidence, got %q", resp.Content)
+	}
+}
+
+func TestExtractiveProviderDoesNotAnswerYesNoWithoutRelationEvidence(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query: "india neighbor nepal",
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[wiki] Nepal / Demographics\nSection: Demographics\nURL: memory://nepal\nScore: 16.0000\nNepal and India have religious, cultural and marital ties.\n\n### USER QUESTION\nIs India a neighbor of Nepal?\n\n### ANSWER\n"},
+			{Role: "user", Content: "Is India a neighbor of Nepal?"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(resp.Content, "Yes. ") || strings.HasPrefix(resp.Content, "No. ") {
+		t.Fatalf("expected no yes/no synthesis without relation evidence, got %q", resp.Content)
+	}
+}
+
+func TestExtractiveProviderDoesNotUseRetrievalOnlyAliasAsProof(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query:       "india neighbor neighbour adjacent border bordering neighb county country nepal",
+		AnswerQuery: "india neighbor nepal neighbour border",
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[wiki] Nepal / Regional cooperation\nSection: Regional cooperation\nURL: memory://nepal\nScore: 30.0000\nNepal emphasises greater cooperation in South Asia and actively pushed for the establishment of SAARC. Nepal was one of the first countries to recognise an independent Bangladesh, and seaports in Bangladesh are seen as viable alternatives to India's monopoly on Nepal's third-country trade.\n\n### USER QUESTION\nIs India a neighbor county of Nepal?\n\n### ANSWER\n"},
+			{Role: "user", Content: "Is India a neighbor county of Nepal?"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.HasPrefix(resp.Content, "Yes. ") || strings.HasPrefix(resp.Content, "No. ") {
+		t.Fatalf("expected retrieval-only country alias not to prove answer, got %q", resp.Content)
 	}
 }

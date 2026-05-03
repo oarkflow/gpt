@@ -3,6 +3,7 @@ package rag
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -625,5 +626,50 @@ func TestRebuildRestoresLatestStoredDocuments(t *testing.T) {
 	}
 	if index.Stats().Documents != 1 {
 		t.Fatalf("expected one latest document after rebuild, got %#v", index.Stats())
+	}
+}
+
+func TestReloadRefreshesInMemoryIndexFromDisk(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	meta, err := storage.NewSQLiteStore(filepath.Join(root, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := storage.NewDocumentStore(filepath.Join(root, "docs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{DataDir: filepath.Join(root, "index"), DocumentStore: docs, MetaStore: meta}
+	writer, err := NewIndex(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := NewIndex(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.AddDocument(ctx, domain.Document{SourceID: "manual", URI: "memory://one", Title: "One", Content: "Area\nTotal 147,516 km2."}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(writer.ReloadMarkerPath()); err != nil {
+		t.Fatalf("expected reload marker: %v", err)
+	}
+	before, err := reader.Search(ctx, "Area", 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before) != 0 {
+		t.Fatalf("expected stale reader before reload, got %#v", before)
+	}
+	if err := reader.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, err := reader.Search(ctx, "Area", 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 1 || !strings.Contains(after[0].Chunk.Text, "147,516") {
+		t.Fatalf("expected reloaded result, got %#v", after)
 	}
 }

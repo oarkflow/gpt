@@ -3,10 +3,17 @@ package ingest
 import (
 	"context"
 	"database/sql"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/oarkflow/gpt/internal/config"
+	"github.com/oarkflow/gpt/internal/rag"
+	"github.com/oarkflow/gpt/internal/storage"
 	_ "modernc.org/sqlite"
 )
 
@@ -88,6 +95,90 @@ func TestVendorsIncludesImplementedConnectors(t *testing.T) {
 		if !implemented[kind] {
 			t.Fatalf("expected %s vendor to be implemented", kind)
 		}
+	}
+}
+
+func TestNormalizeAdhocSourceInfersHTTPAndStableID(t *testing.T) {
+	src, err := NormalizeAdhocSource(config.SourceConfig{Location: "https://en.wikipedia.org/wiki/Nepal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.Kind != "http" {
+		t.Fatalf("expected http kind, got %q", src.Kind)
+	}
+	if src.ID != "http-en-wikipedia-org-wiki-nepal" {
+		t.Fatalf("unexpected stable id %q", src.ID)
+	}
+	if src.Options["acl"] != "default,admin" {
+		t.Fatalf("expected default acl, got %#v", src.Options)
+	}
+}
+
+func TestNormalizeAdhocSourceInfersFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "doc.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src, err := NormalizeAdhocSource(config.SourceConfig{Location: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.Kind != "file" {
+		t.Fatalf("expected file kind, got %q", src.Kind)
+	}
+}
+
+func TestSyncAdhocSourcePersistsAndIndexesHTTPSource(t *testing.T) {
+	ctx := context.Background()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("<html><body><h1>Nepal</h1><p>Kathmandu is the capital of Nepal.</p></body></html>"))
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	meta, err := storage.NewSQLiteStore(filepath.Join(root, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := storage.NewDocumentStore(filepath.Join(root, "documents"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := rag.NewIndex(rag.Options{DataDir: filepath.Join(root, "index"), DocumentStore: docs, MetaStore: meta})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(Options{
+		Config:    &config.Config{},
+		Index:     index,
+		MetaStore: meta,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	src := config.SourceConfig{Location: server.URL}
+	normalized, err := NormalizeAdhocSource(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SyncAdhocSource(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := meta.LoadSource(ctx, normalized.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Status != "ready" || persisted.Location != server.URL {
+		t.Fatalf("unexpected persisted source %#v", persisted)
+	}
+	results, err := index.Search(ctx, "Kathmandu capital Nepal", 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) == 0 || results[0].Citation.SourceID != normalized.ID {
+		t.Fatalf("expected indexed ad-hoc source result, got %#v", results)
+	}
+	if err := service.SyncSource(ctx, normalized.ID); err != nil {
+		t.Fatalf("expected persisted source id to sync without config: %v", err)
 	}
 }
 

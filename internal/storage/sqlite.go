@@ -116,6 +116,26 @@ func (s *SQLiteStore) ListSources(ctx context.Context) ([]domain.Source, error) 
 	return out, rows.Err()
 }
 
+func (s *SQLiteStore) LoadSource(ctx context.Context, id string) (domain.Source, error) {
+	var src domain.Source
+	var lastSync sql.NullString
+	var optionsJSON string
+	err := s.db.QueryRowContext(ctx, `select id, kind, location, status, last_sync_at, checkpoint, description, options_json from sources where id=?`, id).
+		Scan(&src.ID, &src.Kind, &src.Location, &src.Status, &lastSync, &src.Checkpoint, &src.Description, &optionsJSON)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return src, ErrNotFound
+		}
+		return src, err
+	}
+	if lastSync.Valid {
+		t, _ := time.Parse(time.RFC3339Nano, lastSync.String)
+		src.LastSyncAt = &t
+	}
+	_ = json.Unmarshal([]byte(optionsJSON), &src.Options)
+	return src, nil
+}
+
 func (s *SQLiteStore) SaveSession(ctx context.Context, sess domain.Session) error {
 	payload, _ := json.Marshal(sess)
 	_, err := s.db.ExecContext(ctx, `insert into sessions(id,payload_json,updated_at) values(?,?,?)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
@@ -108,6 +109,74 @@ func TestIngestVendorsRequiresAuth(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected ok, got %d", resp.StatusCode)
+	}
+}
+
+func TestDirectSourceIngestRequiresAdminAndIndexesSource(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("<html><body><p>Pokhara is a city in Nepal.</p></body></html>"))
+	}))
+	defer upstream.Close()
+	server := testServer(t)
+	body := bytes.NewBufferString(`{"location":"` + upstream.URL + `","kind":"http","id":"runtime-nepal"}`)
+	req, _ := http.NewRequest(http.MethodPost, "/v1/ingest/sources", body)
+	req.Header.Set("Authorization", "Bearer dev-user-key")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := server.app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected non-admin forbidden, got %d", resp.StatusCode)
+	}
+
+	body = bytes.NewBufferString(`{"location":"` + upstream.URL + `","kind":"http","id":"runtime-nepal"}`)
+	req, _ = http.NewRequest(http.MethodPost, "/v1/ingest/sources", body)
+	req.Header.Set("Authorization", "Bearer dev-admin-key")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = server.app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected admin ingest ok, got %d: %s", resp.StatusCode, payload)
+	}
+	var ingestPayload struct {
+		SourceID string `json:"source_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ingestPayload); err != nil {
+		t.Fatal(err)
+	}
+	if ingestPayload.SourceID != "runtime-nepal" {
+		t.Fatalf("expected source id, got %#v", ingestPayload)
+	}
+
+	searchBody := bytes.NewBufferString(`{"query":"Pokhara Nepal","limit":2}`)
+	searchReq, _ := http.NewRequest(http.MethodPost, "/v1/search", searchBody)
+	searchReq.Header.Set("Authorization", "Bearer dev-user-key")
+	searchReq.Header.Set("Content-Type", "application/json")
+	searchResp, err := server.app.Test(searchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if searchResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected search ok, got %d", searchResp.StatusCode)
+	}
+	var payload struct {
+		Data []domain.SearchResult `json:"data"`
+	}
+	if err := json.NewDecoder(searchResp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, result := range payload.Data {
+		if result.Citation.SourceID == "runtime-nepal" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected runtime source in search results, got %#v", payload.Data)
 	}
 }
 

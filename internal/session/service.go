@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -87,15 +88,21 @@ type Usage struct {
 	RetrievedSources    []string `json:"retrieved_sources"`
 	RetrievalQuery      string   `json:"retrieval_query"`
 	RetrievalQueryCount int      `json:"retrieval_query_count"`
+	AnswerQuery         string   `json:"answer_query,omitempty"`
 	RetrievalConfidence float64  `json:"retrieval_confidence"`
 	LowConfidence       bool     `json:"low_confidence"`
 	Intent              string   `json:"intent"`
+	AnswerType          string   `json:"answer_type,omitempty"`
+	EvidenceLoopCount   int      `json:"evidence_loop_count,omitempty"`
+	SelectedEvidence    int      `json:"selected_evidence_count,omitempty"`
+	JudgeUsed           bool     `json:"judge_used,omitempty"`
+	AnswerConfidence    float64  `json:"answer_confidence,omitempty"`
 }
 
 const notFoundAnswer = "This information was not found in the ingested data."
 
 func (s *Service) Chat(ctx context.Context, req ChatRequest) (ChatResponse, error) {
-	completion, citations, userQuery, usage, err := s.prepareCompletion(ctx, req)
+	completion, _, results, userQuery, usage, err := s.prepareCompletion(ctx, req)
 	if err != nil {
 		return ChatResponse{}, err
 	}
@@ -104,9 +111,38 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest) (ChatResponse, erro
 		usage.TotalTokens = usage.InputTokens + usage.ContextTokens + usage.OutputTokens
 		return ChatResponse{Model: choose(req.Model, "extractive"), Content: notFoundAnswer, Usage: usage}, nil
 	}
+	analysis := analyzeQuestion(userQuery, s.cfg)
+	usage.AnswerType = analysis.AnswerType
+	if choose(completion.Model, "extractive") == "extractive" {
+		if answer, selected, evidenceUsage, ok := s.answerExtractiveFromEvidenceLoop(ctx, req, userQuery, analysis, results); ok {
+			usage.EvidenceLoopCount = evidenceUsage.loopCount
+			usage.SelectedEvidence = len(selected)
+			usage.AnswerConfidence = evidenceUsage.confidence
+			usage.OutputTokens = estimateTokens(answer)
+			usage.TotalTokens = usage.InputTokens + usage.ContextTokens + usage.OutputTokens
+			if err := s.saveAssistantMessage(ctx, req, answer); err != nil {
+				return ChatResponse{}, err
+			}
+			citations := citationsForEvidence(userQuery, selected)
+			return ChatResponse{Model: choose(req.Model, "extractive"), Content: answer, Citations: citations, Usage: usage}, nil
+		}
+		if !hasFallbackAnswerEvidence(userQuery, analysis, results) {
+			usage.OutputTokens = estimateTokens(notFoundAnswer)
+			usage.TotalTokens = usage.InputTokens + usage.ContextTokens + usage.OutputTokens
+			if err := s.saveAssistantMessage(ctx, req, notFoundAnswer); err != nil {
+				return ChatResponse{}, err
+			}
+			return ChatResponse{Model: choose(req.Model, "extractive"), Content: notFoundAnswer, Usage: usage}, nil
+		}
+	}
 	resp, err := s.inference.Complete(ctx, completion)
 	if err != nil {
 		return ChatResponse{}, err
+	}
+	if shouldUseJudge(s.cfg, completion, resp.Content) {
+		if judged, ok := s.judgeExtractiveAnswer(ctx, userQuery, completion); ok {
+			resp.Content = judged
+		}
 	}
 	toolCalls := append([]domain.ToolCall{}, resp.ToolCalls...)
 	toolCalls = append(toolCalls, tools.ExtractToolCalls(resp.Content)...)
@@ -121,27 +157,31 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest) (ChatResponse, erro
 			toolResults = append(toolResults, result)
 		}
 	}
+	_ = s.saveAssistantMessage(ctx, req, resp.Content)
+	usage.OutputTokens = estimateTokens(resp.Content)
+	usage.TotalTokens = usage.InputTokens + usage.ContextTokens + usage.OutputTokens
+	outputCitations := filterResultCitations(userQuery, resp.Content, results)
+	return ChatResponse{Model: resp.Model, Content: resp.Content, Citations: outputCitations, Tools: toolResults, Usage: usage}, nil
+}
+
+func (s *Service) saveAssistantMessage(ctx context.Context, req ChatRequest, answer string) error {
+	if s.sessions == nil {
+		return nil
+	}
 	sessionID := req.SessionID
 	if sessionID == "" {
 		sessionID = fmt.Sprintf("sess_%d", time.Now().UnixNano())
 	}
 	sess := domain.Session{
 		ID:        sessionID,
-		Messages:  append(req.Messages, domain.Message{Role: "assistant", Content: resp.Content, Time: time.Now().UTC()}),
+		Messages:  append(req.Messages, domain.Message{Role: "assistant", Content: answer, Time: time.Now().UTC()}),
 		UpdatedAt: time.Now().UTC(),
 	}
-	_ = s.sessions.Save(ctx, sess)
-	usage.OutputTokens = estimateTokens(resp.Content)
-	usage.TotalTokens = usage.InputTokens + usage.ContextTokens + usage.OutputTokens
-	outputCitations := citations
-	if req.Model != "extractive" {
-		outputCitations = filterCitations(userQuery, resp.Content, citations)
-	}
-	return ChatResponse{Model: resp.Model, Content: resp.Content, Citations: outputCitations, Tools: toolResults, Usage: usage}, nil
+	return s.sessions.Save(ctx, sess)
 }
 
 func (s *Service) StreamChat(ctx context.Context, req ChatRequest) (<-chan model.StreamEvent, []domain.Citation, error) {
-	completion, citations, _, usage, err := s.prepareCompletion(ctx, req)
+	completion, citations, _, _, usage, err := s.prepareCompletion(ctx, req)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -159,19 +199,21 @@ func (s *Service) StreamChat(ctx context.Context, req ChatRequest) (<-chan model
 	return events, citations, err
 }
 
-func (s *Service) prepareCompletion(ctx context.Context, req ChatRequest) (model.CompletionRequest, []domain.Citation, string, Usage, error) {
+func (s *Service) prepareCompletion(ctx context.Context, req ChatRequest) (model.CompletionRequest, []domain.Citation, []domain.SearchResult, string, Usage, error) {
 	userQuery := latestUser(req.Messages)
 	query := expandRetrievalQuery(userQuery, s.cfg)
 	queries := expandedRetrievalQueries(userQuery, s.cfg)
+	answerQuery := expandAnswerQuery(userQuery, s.cfg)
 	intent, limit := retrievalIntentAndLimit(userQuery, s.cfg)
 	results, err := s.index.SearchMulti(ctx, queries, limit, req.APIKeyACL)
 	if err != nil {
-		return model.CompletionRequest{}, nil, "", Usage{}, err
+		return model.CompletionRequest{}, nil, nil, "", Usage{}, err
 	}
 	confidence := retrievalConfidence(results)
 	lowConfidence := len(results) > 0 && confidence < lowConfidenceThreshold(s.cfg)
 	contextText := buildGroundedPrompt(promptInput{
 		Query:         userQuery,
+		AnswerQuery:   answerQuery,
 		Results:       results,
 		Intent:        intent,
 		LowConfidence: lowConfidence,
@@ -195,16 +237,675 @@ func (s *Service) prepareCompletion(ctx context.Context, req ChatRequest) (model
 		RetrievedSources:    retrievedSources(results),
 		RetrievalQuery:      query,
 		RetrievalQueryCount: len(queries),
+		AnswerQuery:         answerQuery,
 		RetrievalConfidence: confidence,
 		LowConfidence:       lowConfidence,
 		Intent:              string(intent),
 	}
 	return model.CompletionRequest{
-		Model:    req.Model,
-		Query:    query,
-		Messages: all,
-		System:   strictSystemPrompt(s.cfg),
-	}, citations, userQuery, usage, nil
+		Model:       req.Model,
+		Query:       query,
+		AnswerQuery: answerQuery,
+		Messages:    all,
+		System:      strictSystemPrompt(s.cfg),
+	}, citations, results, userQuery, usage, nil
+}
+
+type QuestionAnalysis struct {
+	Intent          string
+	AnswerType      string
+	SubjectEntities []string
+	TargetEntities  []string
+	RelationTerms   []string
+	RelationSurface string
+	AnswerTerms     []string
+	Constraints     []string
+	NeedsJudge      bool
+	FallbackQueries []string
+}
+
+type evidenceLoopUsage struct {
+	loopCount  int
+	confidence float64
+}
+
+type evidenceCandidate struct {
+	result domain.SearchResult
+	text   string
+	score  float64
+	value  string
+}
+
+func analyzeQuestion(query string, cfg *config.Config) QuestionAnalysis {
+	intent, rule := bestIntentRule(query, cfg)
+	answerType := strings.ToLower(strings.TrimSpace(rule.AnswerType))
+	if answerType == "" {
+		switch {
+		case isYesNoQuestionText(query):
+			answerType = "boolean"
+		case looksLikeValueListQuestion(query):
+			answerType = "value_list"
+		default:
+			answerType = "unknown"
+		}
+	}
+	entities := namedEntitiesFromQuestion(query)
+	answerTerms := lexicalTokens(expandAnswerQuery(query, cfg))
+	entitySet := map[string]bool{}
+	for _, entity := range entities {
+		for _, token := range lexicalTokens(entity) {
+			entitySet[token] = true
+		}
+	}
+	stop := answerStopwordSet(cfg)
+	var filteredAnswerTerms []string
+	for _, term := range answerTerms {
+		if entitySet[term] || stop[term] {
+			continue
+		}
+		filteredAnswerTerms = append(filteredAnswerTerms, term)
+	}
+	analysis := QuestionAnalysis{
+		Intent:          intent,
+		AnswerType:      answerType,
+		AnswerTerms:     uniqueStringsLocal(filteredAnswerTerms),
+		RelationTerms:   relationTermsForQuestion(query, cfg),
+		RelationSurface: "",
+		NeedsJudge:      answerType == "boolean",
+		FallbackQueries: append([]string{}, rule.FallbackQueries...),
+	}
+	if len(entities) > 0 {
+		analysis.SubjectEntities = []string{entities[0]}
+	}
+	if len(entities) > 1 {
+		analysis.TargetEntities = []string{entities[1]}
+	}
+	analysis.RelationSurface, analysis.Constraints = relationAndConstraintsFromQuestion(query, analysis.AnswerType, analysis.SubjectEntities, analysis.TargetEntities)
+	if analysis.AnswerType == "boolean" && analysis.RelationSurface != "" {
+		analysis.RelationTerms = lexicalTokens(analysis.RelationSurface)
+	}
+	return analysis
+}
+
+func bestIntentRule(query string, cfg *config.Config) (string, config.IntentRule) {
+	if cfg == nil || len(cfg.RAG.IntentRules) == 0 {
+		return "unknown", config.IntentRule{}
+	}
+	normalized := " " + strings.ToLower(strings.Join(strings.Fields(query), " ")) + " "
+	names := make([]string, 0, len(cfg.RAG.IntentRules))
+	for name := range cfg.RAG.IntentRules {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	bestName := "unknown"
+	var bestRule config.IntentRule
+	bestScore := -1
+	for _, name := range names {
+		rule := cfg.RAG.IntentRules[name]
+		if !intentRuleMatches(normalized, rule) {
+			continue
+		}
+		score := 0
+		if strings.TrimSpace(rule.AnswerType) != "" {
+			score += 100
+		}
+		score += len(rule.Contains) + len(rule.Prefixes)
+		if score > bestScore {
+			bestScore = score
+			bestName = name
+			bestRule = rule
+		}
+	}
+	return bestName, bestRule
+}
+
+func looksLikeValueListQuestion(query string) bool {
+	fields := lexicalTokens(query)
+	if len(fields) == 0 {
+		return false
+	}
+	tokenSet := map[string]bool{}
+	for _, field := range fields {
+		tokenSet[field] = true
+	}
+	return tokenSet["which"] || tokenSet["what"]
+}
+
+func namedEntitiesFromQuestion(query string) []string {
+	fields := strings.FieldsFunc(query, func(r rune) bool {
+		return !(unicode.IsLetter(r) || r == '\'' || r == '-')
+	})
+	var entities []string
+	for _, field := range fields {
+		field = strings.Trim(field, `"'’“”‘’[]{}<>/\\|*_+=~`)
+		if len([]rune(field)) < 2 {
+			continue
+		}
+		runes := []rune(field)
+		if unicode.IsUpper(runes[0]) && !isQuestionLead(field) {
+			entities = append(entities, field)
+		}
+	}
+	return uniqueStringsLocal(entities)
+}
+
+func isQuestionLead(token string) bool {
+	switch strings.ToLower(token) {
+	case "is", "are", "was", "were", "do", "does", "did", "can", "could", "has", "have", "had", "what", "where", "when", "which", "who", "why", "how", "in":
+		return true
+	default:
+		return false
+	}
+}
+
+func answerStopwordSet(cfg *config.Config) map[string]bool {
+	out := map[string]bool{}
+	if cfg == nil {
+		return out
+	}
+	for _, stop := range cfg.RAG.AnswerStopwords {
+		for _, token := range lexicalTokens(stop) {
+			out[token] = true
+		}
+	}
+	return out
+}
+
+func relationTermsForQuestion(query string, cfg *config.Config) []string {
+	stop := answerStopwordSet(cfg)
+	var out []string
+	for _, token := range lexicalTokens(expandAnswerQuery(query, cfg)) {
+		if stop[token] || structuralQuestionToken(token) || structuralRelationGlue(token) {
+			continue
+		}
+		out = append(out, token)
+	}
+	return uniqueStringsLocal(out)
+}
+
+func relationAndConstraintsFromQuestion(query, answerType string, subjects, targets []string) (string, []string) {
+	if len(subjects) == 0 || len(targets) == 0 {
+		return "", nil
+	}
+	lower := strings.ToLower(query)
+	subject := strings.ToLower(subjects[0])
+	target := strings.ToLower(targets[0])
+	subjectIdx := strings.Index(lower, subject)
+	targetIdx := strings.Index(lower, target)
+	if subjectIdx < 0 || targetIdx < 0 || targetIdx <= subjectIdx {
+		return "", nil
+	}
+	between := query[subjectIdx+len(subjects[0]) : targetIdx]
+	words := surfaceWords(between)
+	var kept []string
+	for _, word := range words {
+		if structuralRelationGlue(strings.ToLower(word)) {
+			continue
+		}
+		kept = append(kept, word)
+	}
+	if len(kept) == 0 {
+		return "", nil
+	}
+	if answerType == "boolean" && len(kept) > 1 {
+		return kept[len(kept)-1], lexicalTokens(strings.Join(kept[:len(kept)-1], " "))
+	}
+	return strings.Join(kept, " "), nil
+}
+
+func surfaceWords(input string) []string {
+	return strings.FieldsFunc(input, func(r rune) bool {
+		return !unicode.IsLetter(r) && r != '\'' && r != '-'
+	})
+}
+
+func structuralQuestionToken(token string) bool {
+	switch strings.ToLower(token) {
+	case "which", "what", "where", "when", "who", "whom", "whose", "why", "how":
+		return true
+	default:
+		return false
+	}
+}
+
+func structuralRelationGlue(token string) bool {
+	switch strings.ToLower(token) {
+	case "with", "of", "to", "from", "in", "on", "at", "by", "for", "the", "a", "an":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Service) answerExtractiveFromEvidenceLoop(ctx context.Context, req ChatRequest, query string, analysis QuestionAnalysis, initial []domain.SearchResult) (string, []evidenceCandidate, evidenceLoopUsage, bool) {
+	switch analysis.AnswerType {
+	case "boolean", "value_list":
+	default:
+		return "", nil, evidenceLoopUsage{}, false
+	}
+	maxLoops := maxEvidenceLoops(s.cfg)
+	if maxLoops < 1 {
+		maxLoops = 1
+	}
+	seen := map[string]bool{}
+	results := initial
+	for loop := 1; loop <= maxLoops; loop++ {
+		if selected, ok := selectEvidenceCandidates(analysis, results, s.cfg); ok {
+			answer, ok := composeTypedAnswer(analysis, selected)
+			if ok {
+				return answer, []evidenceCandidate{selected}, evidenceLoopUsage{loopCount: loop, confidence: selected.score}, true
+			}
+		}
+		for _, result := range results {
+			seen[result.Chunk.ID] = true
+		}
+		if loop == maxLoops || len(analysis.FallbackQueries) == 0 || s.index == nil {
+			break
+		}
+		fallback, err := s.index.SearchMulti(ctx, analysis.FallbackQueries, fallbackLimit(analysis, s.cfg), req.APIKeyACL)
+		if err != nil {
+			break
+		}
+		for _, result := range fallback {
+			if !seen[result.Chunk.ID] {
+				results = append(results, result)
+			}
+		}
+	}
+	return "", nil, evidenceLoopUsage{loopCount: maxLoops}, false
+}
+
+func selectEvidenceCandidates(analysis QuestionAnalysis, results []domain.SearchResult, cfg *config.Config) (evidenceCandidate, bool) {
+	limit := candidateSentenceLimit(cfg)
+	var candidates []evidenceCandidate
+	for _, result := range results {
+		for _, sentence := range sentenceSpans(result.Chunk.Text) {
+			sentence = strings.Join(strings.Fields(sentence), " ")
+			if sentence == "" {
+				continue
+			}
+			candidate := evidenceCandidate{result: result, text: sentence}
+			candidate.value = answerValueForCandidate(analysis, sentence, cfg)
+			candidate.score = scoreEvidenceCandidate(analysis, candidate, cfg)
+			if candidate.score > 0 {
+				candidates = append(candidates, candidate)
+			}
+			if len(candidates) >= limit {
+				break
+			}
+		}
+		if len(candidates) >= limit {
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return evidenceCandidate{}, false
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].score > candidates[j].score
+	})
+	best := candidates[0]
+	if analysis.AnswerType == "value_list" && strings.TrimSpace(best.value) == "" {
+		return evidenceCandidate{}, false
+	}
+	if analysis.AnswerType == "boolean" && len(analysis.Constraints) > 0 && strings.TrimSpace(best.value) == "" {
+		return evidenceCandidate{}, false
+	}
+	if best.score < 6 {
+		return evidenceCandidate{}, false
+	}
+	return best, true
+}
+
+func scoreEvidenceCandidate(analysis QuestionAnalysis, candidate evidenceCandidate, cfg *config.Config) float64 {
+	directEntities, contextualEntities := entityCoverage(candidate, append(analysis.SubjectEntities, analysis.TargetEntities...))
+	requiredEntities := len(append(analysis.SubjectEntities, analysis.TargetEntities...))
+	if requiredEntities > 0 && directEntities+contextualEntities < requiredEntities {
+		return 0
+	}
+	if len(analysis.SubjectEntities) > 0 && !candidateContainsEntity(candidate.text, analysis.SubjectEntities[0]) {
+		return 0
+	}
+	haystack := lexicalTokenSet(candidate.text)
+	relationHits := 0
+	for _, term := range analysis.RelationTerms {
+		if haystack[term] {
+			relationHits++
+		}
+	}
+	if relationHits == 0 {
+		for _, term := range analysis.AnswerTerms {
+			if haystack[term] {
+				relationHits++
+			}
+		}
+	}
+	if relationHits == 0 {
+		return 0
+	}
+	score := float64(directEntities*4 + contextualEntities*2 + relationHits*2)
+	if strings.TrimSpace(candidate.value) != "" {
+		score += 10
+	}
+	if len(analysis.Constraints) > 0 {
+		if constraintTermsSatisfied(candidate.text+" "+candidate.value, analysis.Constraints) {
+			score += float64(len(analysis.Constraints) * 6)
+		} else if strings.TrimSpace(candidate.value) != "" {
+			score += 4
+		}
+	}
+	if relationSurfaceAppears(candidate.text, analysis.RelationSurface) {
+		score += 8
+	}
+	score += proximityScore(candidate.text, append(analysis.SubjectEntities, analysis.TargetEntities...), append(analysis.RelationTerms, analysis.AnswerTerms...))
+	return score
+}
+
+func relationSurfaceAppears(text, relation string) bool {
+	relation = strings.TrimSpace(relation)
+	if relation == "" {
+		return false
+	}
+	return properNameContains(text, relation)
+}
+
+func constraintTermsSatisfied(text string, constraints []string) bool {
+	if len(constraints) == 0 {
+		return true
+	}
+	haystack := lexicalTokenSet(text)
+	for _, term := range constraints {
+		if !haystack[term] {
+			return false
+		}
+	}
+	return true
+}
+
+func entityCoverage(candidate evidenceCandidate, entities []string) (int, int) {
+	direct := 0
+	contextual := 0
+	for _, entity := range entities {
+		switch {
+		case candidateContainsEntity(candidate.text, entity):
+			direct++
+		case candidateContextContainsEntity(candidate.result, entity):
+			contextual++
+		}
+	}
+	return direct, contextual
+}
+
+func candidateContainsEntity(text, entity string) bool {
+	entity = strings.TrimSpace(entity)
+	if entity == "" {
+		return false
+	}
+	return properNameContains(text, entity)
+}
+
+func candidateContextContainsEntity(result domain.SearchResult, entity string) bool {
+	context := strings.Join([]string{
+		result.Citation.Title,
+		result.Chunk.Title,
+		result.Chunk.Section,
+		result.Document.Title,
+		result.Document.URI,
+	}, " ")
+	return properNameContains(context, entity)
+}
+
+func properNameContains(text, name string) bool {
+	lowerText := strings.ToLower(text)
+	lowerName := strings.ToLower(strings.TrimSpace(name))
+	if lowerName == "" {
+		return false
+	}
+	start := 0
+	for {
+		idx := strings.Index(lowerText[start:], lowerName)
+		if idx < 0 {
+			return false
+		}
+		idx += start
+		beforeOK := idx == 0 || !isTokenRune(rune(lowerText[idx-1]))
+		afterIdx := idx + len(lowerName)
+		afterOK := afterIdx >= len(lowerText) || !isTokenRune(rune(lowerText[afterIdx]))
+		if beforeOK && afterOK {
+			return true
+		}
+		start = idx + len(lowerName)
+	}
+}
+
+func isTokenRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsNumber(r)
+}
+
+func answerValueForCandidate(analysis QuestionAnalysis, text string, cfg *config.Config) string {
+	if analysis.AnswerType != "value_list" && analysis.AnswerType != "boolean" {
+		return ""
+	}
+	return extractValuePhraseAfterEntity(text, analysis.SubjectEntities)
+}
+
+func extractValuePhraseAfterEntity(text string, entities []string) string {
+	if len(entities) == 0 {
+		return ""
+	}
+	lower := strings.ToLower(text)
+	entity := strings.ToLower(strings.TrimSpace(entities[0]))
+	idx := strings.Index(lower, entity)
+	if idx < 0 {
+		return ""
+	}
+	after := text[idx+len(entity):]
+	lowerAfter := strings.ToLower(after)
+	marker, markerIdx := firstValuePhraseMarker(lowerAfter)
+	if markerIdx < 0 {
+		return ""
+	}
+	phrase := after[markerIdx:]
+	if end := strings.IndexAny(phrase, ".;:"); end >= 0 {
+		phrase = phrase[:end]
+	}
+	for _, marker := range []string{" while ", " although ", " though ", " whereas ", " but "} {
+		if idx := strings.Index(strings.ToLower(phrase), marker); idx >= 0 {
+			phrase = phrase[:idx]
+		}
+	}
+	phrase = strings.TrimSpace(phrase)
+	if phrase == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(phrase), strings.TrimSpace(marker)+" ") || strings.EqualFold(strings.TrimSpace(phrase), strings.TrimSpace(marker)) {
+		return cleanExtractedPhrase(phrase)
+	}
+	return cleanExtractedPhrase(strings.TrimSpace(marker) + " " + phrase)
+}
+
+func firstValuePhraseMarker(lowerText string) (string, int) {
+	markers := []string{
+		" to the ", " to ", " in the ", " in ", " at the ", " at ", " on the ", " on ",
+		" from the ", " from ", " of the ", " of ", " by the ", " by ", " as the ", " as ",
+		" for the ", " for ", " with the ", " with ",
+	}
+	bestMarker := ""
+	bestIdx := -1
+	for _, marker := range markers {
+		idx := strings.Index(lowerText, marker)
+		if idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+			bestIdx = idx
+			bestMarker = marker
+		}
+	}
+	return bestMarker, bestIdx
+}
+
+func cleanExtractedPhrase(value string) string {
+	value = strings.TrimSpace(value)
+	value = strings.Trim(value, `"'’“”‘’[]{}()`)
+	fields := strings.Fields(value)
+	if len(fields) == 0 {
+		return ""
+	}
+	phrase := strings.ToLower(strings.Join(fields, " "))
+	phrase = strings.NewReplacer(" ,", ",", " .", ".", " ;", ";").Replace(phrase)
+	phrase = strings.TrimRight(phrase, " ,")
+	return phrase
+}
+
+func proximityScore(text string, entities, terms []string) float64 {
+	lower := strings.ToLower(text)
+	best := 0.0
+	for _, entity := range entities {
+		entityIdx := strings.Index(lower, strings.ToLower(entity))
+		if entityIdx < 0 {
+			continue
+		}
+		for _, term := range terms {
+			if len(term) < 3 {
+				continue
+			}
+			termIdx := strings.Index(lower, strings.ToLower(term))
+			if termIdx < 0 {
+				continue
+			}
+			distance := entityIdx - termIdx
+			if distance < 0 {
+				distance = -distance
+			}
+			score := 2.0
+			if distance < 80 {
+				score = 4.0
+			} else if distance < 180 {
+				score = 3.0
+			}
+			if score > best {
+				best = score
+			}
+		}
+	}
+	return best
+}
+
+func composeTypedAnswer(analysis QuestionAnalysis, selected evidenceCandidate) (string, bool) {
+	switch analysis.AnswerType {
+	case "boolean":
+		if len(analysis.SubjectEntities) == 0 || len(analysis.TargetEntities) == 0 {
+			return "", false
+		}
+		if len(analysis.Constraints) > 0 {
+			if strings.TrimSpace(selected.value) == "" {
+				return "", false
+			}
+			if constraintTermsSatisfied(selected.value, analysis.Constraints) {
+				return "Yes. " + selected.text, true
+			}
+			return "No. " + selected.text, true
+		}
+		return "Yes. " + selected.text, true
+	case "value_list":
+		if strings.TrimSpace(selected.value) == "" || len(analysis.SubjectEntities) == 0 || len(analysis.TargetEntities) == 0 || strings.TrimSpace(analysis.RelationSurface) == "" {
+			return "", false
+		}
+		return fmt.Sprintf("%s %s %s %s.", analysis.SubjectEntities[0], analysis.RelationSurface, analysis.TargetEntities[0], selected.value), true
+	default:
+		return "", false
+	}
+}
+
+func citationsForEvidence(query string, selected []evidenceCandidate) []domain.Citation {
+	citations := make([]domain.Citation, 0, len(selected))
+	for _, evidence := range selected {
+		citation := evidence.result.Citation
+		citation.Snippet = focusedSnippet(evidence.text, append(lexicalTokens(query), lexicalTokens(evidence.text)...))
+		citations = append(citations, citation)
+	}
+	return citations
+}
+
+func hasFallbackAnswerEvidence(query string, analysis QuestionAnalysis, results []domain.SearchResult) bool {
+	if analysis.AnswerType != "unknown" {
+		return true
+	}
+	required := nonEntityQueryTerms(query)
+	if len(required) == 0 {
+		return true
+	}
+	for _, result := range results {
+		haystack := lexicalTokenSet(strings.Join([]string{
+			result.Chunk.Text,
+			result.Chunk.Title,
+			result.Chunk.Section,
+			result.Chunk.Metadata["section"],
+			result.Citation.Title,
+		}, " "))
+		for _, term := range required {
+			if haystack[term] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nonEntityQueryTerms(query string) []string {
+	entitySet := map[string]bool{}
+	for _, entity := range namedEntitiesFromQuestion(query) {
+		for _, token := range lexicalTokens(entity) {
+			entitySet[token] = true
+		}
+	}
+	var out []string
+	for _, term := range lexicalTokens(query) {
+		if entitySet[term] || structuralQuestionToken(term) || structuralRelationGlue(term) {
+			continue
+		}
+		out = append(out, term)
+	}
+	return uniqueStringsLocal(out)
+}
+
+func maxEvidenceLoops(cfg *config.Config) int {
+	if cfg != nil && cfg.RAG.MaxEvidenceLoops > 0 {
+		return cfg.RAG.MaxEvidenceLoops
+	}
+	return 2
+}
+
+func candidateSentenceLimit(cfg *config.Config) int {
+	if cfg != nil && cfg.RAG.CandidateSentenceLimit > 0 {
+		return cfg.RAG.CandidateSentenceLimit
+	}
+	return 32
+}
+
+func fallbackLimit(analysis QuestionAnalysis, cfg *config.Config) int {
+	if cfg != nil {
+		if rule, ok := cfg.RAG.IntentRules[analysis.Intent]; ok && rule.TopK > 0 {
+			return rule.TopK
+		}
+		if cfg.RAG.TopK > 0 {
+			return cfg.RAG.TopK
+		}
+	}
+	return 8
+}
+
+func uniqueStringsLocal(values []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		key := strings.ToLower(value)
+		if value == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, value)
+	}
+	return out
 }
 
 func latestUser(messages []domain.Message) string {
@@ -222,14 +923,216 @@ func expandRetrievalQuery(query string, cfg *config.Config) string {
 
 func expandedRetrievalQueries(query string, cfg *config.Config) []string {
 	query = strings.TrimSpace(query)
-	if query == "" || cfg == nil || (len(cfg.RAG.QueryAliases) == 0 && len(cfg.RAG.QueryStopwords) == 0) {
+	if query == "" {
 		return []string{query}
+	}
+	if cfg == nil {
+		return rag.NewSynonymGraph(nil, nil).ExpandQueries(query)
 	}
 	return rag.NewSynonymGraph(cfg.RAG.QueryAliases, cfg.RAG.QueryStopwords).ExpandQueries(query)
 }
 
+func expandAnswerQuery(query string, cfg *config.Config) string {
+	query = strings.TrimSpace(query)
+	if query == "" || cfg == nil || (len(cfg.RAG.AnswerAliases) == 0 && len(cfg.RAG.AnswerStopwords) == 0) {
+		return query
+	}
+	return strings.Join(rag.NewSynonymGraph(cfg.RAG.AnswerAliases, cfg.RAG.AnswerStopwords).ExpandQueries(query), " ")
+}
+
+func shouldUseJudge(cfg *config.Config, completion model.CompletionRequest, answer string) bool {
+	if cfg == nil || strings.TrimSpace(cfg.RAG.AnswerJudgeProvider) == "" {
+		return false
+	}
+	if completion.Model != "extractive" {
+		return false
+	}
+	switch answerJudgeMode(cfg) {
+	case "always":
+		return isYesNoQuestionText(latestUser(completion.Messages))
+	case "ambiguous":
+		return isYesNoQuestionText(latestUser(completion.Messages)) && strings.TrimSpace(answer) == notFoundAnswer
+	default:
+		return false
+	}
+}
+
+func answerJudgeMode(cfg *config.Config) string {
+	mode := strings.ToLower(strings.TrimSpace(cfg.RAG.AnswerJudgeMode))
+	if mode == "" {
+		if strings.TrimSpace(cfg.RAG.AnswerJudgeProvider) != "" {
+			return "ambiguous"
+		}
+		return "off"
+	}
+	return mode
+}
+
+func (s *Service) judgeExtractiveAnswer(ctx context.Context, userQuery string, completion model.CompletionRequest) (string, bool) {
+	candidates := judgeCandidatesFromCompletion(completion)
+	if len(candidates) == 0 {
+		return "", false
+	}
+	prompt := buildJudgePrompt(userQuery, completion.AnswerQuery, candidates)
+	resp, err := s.inference.Complete(ctx, model.CompletionRequest{
+		Provider:    s.cfg.RAG.AnswerJudgeProvider,
+		Model:       s.cfg.RAG.AnswerJudgeProvider,
+		Messages:    []domain.Message{{Role: "user", Content: prompt}},
+		MaxTokens:   128,
+		Temperature: 0,
+	})
+	if err != nil {
+		return "", false
+	}
+	decision, ok := parseJudgeDecision(resp.Content, len(candidates))
+	if !ok {
+		return "", false
+	}
+	if decision.Label == "insufficient" {
+		return notFoundAnswer, true
+	}
+	evidence := candidates[decision.EvidenceIndex]
+	if decision.Label == "no" {
+		return "No. " + evidence, true
+	}
+	return "Yes. " + evidence, true
+}
+
+type judgeDecision struct {
+	Label         string `json:"label"`
+	EvidenceIndex int    `json:"evidence_index"`
+}
+
+func parseJudgeDecision(input string, candidateCount int) (judgeDecision, bool) {
+	input = strings.TrimSpace(input)
+	if start := strings.Index(input, "{"); start >= 0 {
+		input = input[start:]
+	}
+	if end := strings.LastIndex(input, "}"); end >= 0 {
+		input = input[:end+1]
+	}
+	var decision judgeDecision
+	if err := json.Unmarshal([]byte(input), &decision); err != nil {
+		return judgeDecision{}, false
+	}
+	decision.Label = strings.ToLower(strings.TrimSpace(decision.Label))
+	if decision.Label != "yes" && decision.Label != "no" && decision.Label != "insufficient" {
+		return judgeDecision{}, false
+	}
+	if decision.Label == "insufficient" {
+		return decision, true
+	}
+	if decision.EvidenceIndex < 0 || decision.EvidenceIndex >= candidateCount {
+		return judgeDecision{}, false
+	}
+	return decision, true
+}
+
+func buildJudgePrompt(userQuery, answerQuery string, candidates []string) string {
+	var b strings.Builder
+	b.WriteString("You are judging whether one evidence sentence directly answers a yes/no question.\n")
+	b.WriteString("Return only JSON with this shape: {\"label\":\"yes|no|insufficient\",\"evidence_index\":0}.\n")
+	b.WriteString("Use only the evidence sentences. If none directly answers, use label insufficient.\n\n")
+	fmt.Fprintf(&b, "Question: %s\n", strings.TrimSpace(userQuery))
+	if strings.TrimSpace(answerQuery) != "" {
+		fmt.Fprintf(&b, "Answer terms: %s\n", strings.TrimSpace(answerQuery))
+	}
+	b.WriteString("Evidence:\n")
+	for idx, candidate := range candidates {
+		fmt.Fprintf(&b, "%d. %s\n", idx, candidate)
+	}
+	return b.String()
+}
+
+func judgeCandidatesFromCompletion(completion model.CompletionRequest) []string {
+	contextText := ""
+	for _, msg := range completion.Messages {
+		if msg.Role == "system" {
+			contextText = msg.Content
+			break
+		}
+	}
+	var candidates []string
+	for _, block := range promptContextBlocks(contextText) {
+		for _, span := range sentenceSpans(stripPromptBlockMetadata(block)) {
+			span = strings.Join(strings.Fields(span), " ")
+			if span != "" {
+				candidates = append(candidates, span)
+				if len(candidates) >= 16 {
+					return candidates
+				}
+			}
+		}
+	}
+	return candidates
+}
+
+func promptContextBlocks(input string) []string {
+	if idx := strings.Index(input, "### CONTEXT BLOCKS"); idx >= 0 {
+		input = input[idx+len("### CONTEXT BLOCKS"):]
+		if end := strings.Index(input, "### USER QUESTION"); end >= 0 {
+			input = input[:end]
+		}
+	}
+	return strings.Split(strings.TrimSpace(input), "\n\n")
+}
+
+func stripPromptBlockMetadata(block string) string {
+	var body []string
+	for _, line := range strings.Split(block, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" ||
+			strings.HasPrefix(trimmed, "[") ||
+			strings.HasPrefix(trimmed, "Section:") ||
+			strings.HasPrefix(trimmed, "URL:") ||
+			strings.HasPrefix(trimmed, "IngestedAt:") ||
+			strings.HasPrefix(trimmed, "Score:") {
+			continue
+		}
+		body = append(body, line)
+	}
+	return strings.Join(body, " ")
+}
+
+func sentenceSpans(input string) []string {
+	var spans []string
+	start := 0
+	for idx, r := range input {
+		if r != '.' && r != '?' && r != '!' && r != '\n' {
+			continue
+		}
+		span := strings.TrimSpace(input[start : idx+len(string(r))])
+		if span != "" {
+			spans = append(spans, span)
+		}
+		start = idx + len(string(r))
+	}
+	if start < len(input) {
+		if span := strings.TrimSpace(input[start:]); span != "" {
+			spans = append(spans, span)
+		}
+	}
+	return spans
+}
+
+func isYesNoQuestionText(query string) bool {
+	fields := strings.FieldsFunc(strings.ToLower(strings.TrimSpace(query)), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+	})
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "is", "are", "was", "were", "do", "does", "did", "can", "could", "has", "have", "had":
+		return true
+	default:
+		return false
+	}
+}
+
 type promptInput struct {
 	Query         string
+	AnswerQuery   string
 	Results       []domain.SearchResult
 	Intent        string
 	LowConfidence bool
@@ -292,6 +1195,7 @@ func buildGroundedPrompt(input promptInput) string {
 			section = result.Chunk.Metadata["section"]
 		}
 		ingestedAt := result.Chunk.Metadata["ingested_at"]
+		text := focusedContextText(result.Chunk.Text, input.Query+" "+input.AnswerQuery, 1200)
 		block := fmt.Sprintf("[%s] %s\nSection: %s\nURL: %s\nIngestedAt: %s\nScore: %.4f\n%s\n\n",
 			result.Citation.SourceID,
 			result.Citation.Title,
@@ -299,7 +1203,7 @@ func buildGroundedPrompt(input promptInput) string {
 			result.Citation.URI,
 			choose(ingestedAt, "unknown"),
 			result.Score,
-			result.Chunk.Text,
+			text,
 		)
 		if remaining <= 0 {
 			break
@@ -333,6 +1237,62 @@ func strictSystemPrompt(cfg *config.Config) string {
 	b.WriteString("- Keep the answer concise and cite the source or section used when helpful.\n")
 	b.WriteString("- If context blocks conflict, mention the discrepancy instead of choosing silently.")
 	return b.String()
+}
+
+func focusedContextText(text, query string, maxChars int) string {
+	text = strings.Join(strings.Fields(text), " ")
+	if maxChars <= 0 || len(text) <= maxChars {
+		return text
+	}
+	terms := lexicalTokens(query)
+	spans := sentenceSpans(text)
+	if len(spans) == 0 {
+		return compact(text, maxChars)
+	}
+	type scoredSpan struct {
+		text  string
+		score int
+		index int
+	}
+	var scored []scoredSpan
+	for idx, span := range spans {
+		haystack := lexicalTokenSet(span)
+		score := 0
+		for _, term := range terms {
+			if haystack[term] {
+				score++
+			}
+		}
+		scored = append(scored, scoredSpan{text: span, score: score, index: idx})
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score == scored[j].score {
+			return scored[i].index < scored[j].index
+		}
+		return scored[i].score > scored[j].score
+	})
+	var chosen []scoredSpan
+	used := 0
+	for _, span := range scored {
+		if span.score == 0 && len(chosen) > 0 {
+			break
+		}
+		next := len(span.text) + 1
+		if used+next > maxChars && len(chosen) > 0 {
+			break
+		}
+		chosen = append(chosen, span)
+		used += next
+		if used >= maxChars {
+			break
+		}
+	}
+	sort.Slice(chosen, func(i, j int) bool { return chosen[i].index < chosen[j].index })
+	var out []string
+	for _, span := range chosen {
+		out = append(out, span.text)
+	}
+	return compact(strings.Join(out, " "), maxChars)
 }
 
 func retrievalConfidence(results []domain.SearchResult) float64 {
@@ -454,6 +1414,63 @@ func filterCitations(query, answer string, citations []domain.Citation) []domain
 	return filtered
 }
 
+func filterResultCitations(query, answer string, results []domain.SearchResult) []domain.Citation {
+	if len(results) == 0 {
+		return nil
+	}
+	if evidence := answerEvidenceText(answer); evidence != "" && evidence != notFoundAnswer {
+		var exact []domain.Citation
+		for _, result := range results {
+			if strings.Contains(strings.ToLower(result.Chunk.Text), strings.ToLower(evidence)) {
+				citation := result.Citation
+				citation.Snippet = focusedSnippet(result.Chunk.Text, append(lexicalTokens(query), lexicalTokens(evidence)...))
+				exact = append(exact, citation)
+			}
+		}
+		if len(exact) > 0 {
+			return exact[:1]
+		}
+	}
+	answerTerms := lexicalTokens(answer)
+	queryTerms := lexicalTokens(query)
+	var scored []scoredCitation
+	for _, result := range results {
+		haystack := strings.ToLower(result.Citation.Title + " " + result.Chunk.Text)
+		score := citationScore(haystack, answerTerms, queryTerms)
+		if score <= 0 {
+			continue
+		}
+		citation := result.Citation
+		citation.Snippet = focusedSnippet(result.Chunk.Text, append(answerTerms, queryTerms...))
+		scored = append(scored, scoredCitation{citation: citation, score: score})
+	}
+	if len(scored) == 0 {
+		return []domain.Citation{results[0].Citation}
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		return scored[i].score > scored[j].score
+	})
+	limit := citationLimit(make([]domain.Citation, len(results)))
+	if len(scored) < limit {
+		limit = len(scored)
+	}
+	filtered := make([]domain.Citation, 0, limit)
+	for i := 0; i < limit; i++ {
+		filtered = append(filtered, scored[i].citation)
+	}
+	return filtered
+}
+
+func answerEvidenceText(answer string) string {
+	answer = strings.TrimSpace(answer)
+	for _, prefix := range []string{"Yes. ", "No. "} {
+		if strings.HasPrefix(answer, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(answer, prefix))
+		}
+	}
+	return answer
+}
+
 type scoredCitation struct {
 	citation domain.Citation
 	score    int
@@ -540,10 +1557,6 @@ func focusedSnippet(snippet string, terms []string) string {
 		end = len(snippet)
 	}
 	return compact(strings.TrimSpace(snippet[start:end]), 260)
-}
-
-func queryKeywords(input string) []string {
-	return lexicalTokens(input)
 }
 
 func lexicalTokens(input string) []string {
