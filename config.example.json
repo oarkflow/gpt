@@ -1,0 +1,65 @@
+{
+  "server": {
+    "addr": ":8080"
+  },
+  "log": {
+    "level": "INFO"
+  },
+  "storage": {
+    "root": "./data",
+    "sqlite_path": "./data/meta.db",
+    "index_dir": "./data/index",
+    "documents_dir": "./data/documents"
+  },
+  "inference": {
+    "default_provider": "extractive",
+    "max_concurrent": 4,
+    "queue_timeout": 5000000000,
+    "request_timeout": 120000000000,
+    "default_max_tokens": 1024,
+    "max_prompt_characters": 98304,
+    "temperature": 0.2
+  },
+  "prompts": {
+    "system": "Answer from retrieved context. If the context is insufficient, say so. Keep answers concise and cite source ids when useful.",
+    "context_header": "Retrieved context:"
+  },
+  "rag": {
+    "query_stopwords": [],
+    "query_aliases": {}
+  },
+  "providers": {
+    "default_task_provider": "extractive",
+    "openai": {
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "",
+      "model": "gpt-4o-mini"
+    },
+    "anthropic": {
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key": "",
+      "model": "claude-3-5-sonnet-latest"
+    },
+    "local": {
+      "base_url": "http://127.0.0.1:8081/v1",
+      "model": "local-model"
+    }
+  },
+  "security": {
+    "bootstrap_api_key": "dev-user-key",
+    "admin_api_key": "dev-admin-key"
+  },
+  "features": {
+    "ocr": false,
+    "vision": false
+  },
+  "sources": [
+    {
+      "id": "docs",
+      "kind": "file",
+      "location": "./examples",
+      "enabled": true,
+      "options": {}
+    }
+  ]
+}

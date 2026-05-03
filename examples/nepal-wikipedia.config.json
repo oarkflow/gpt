@@ -1,0 +1,113 @@
+{
+  "server": {
+    "addr": ":8080"
+  },
+  "log": {
+    "level": "INFO"
+  },
+  "storage": {
+    "root": "./data/nepal-wikipedia",
+    "sqlite_path": "./data/nepal-wikipedia/meta.db",
+    "index_dir": "./data/nepal-wikipedia/index",
+    "documents_dir": "./data/nepal-wikipedia/documents"
+  },
+  "inference": {
+    "default_provider": "extractive",
+    "max_concurrent": 4,
+    "queue_timeout": 5000000000,
+    "request_timeout": 120000000000,
+    "default_max_tokens": 1024,
+    "max_prompt_characters": 98304,
+    "temperature": 0.1
+  },
+  "prompts": {
+    "system": "Answer from retrieved context. If the context is insufficient, say so. Keep answers concise and cite source ids when useful.",
+    "context_header": "Retrieved context:"
+  },
+  "rag": {
+    "query_stopwords": [
+      "a",
+      "an",
+      "and",
+      "are",
+      "how",
+      "in",
+      "is",
+      "of",
+      "the",
+      "to",
+      "was",
+      "were",
+      "what",
+      "when",
+      "where",
+      "which",
+      "who"
+    ],
+    "query_aliases": {
+      "best": [
+        "top",
+        "leading",
+        "notable",
+        "premier"
+      ],
+      "visit": [
+        "tourism",
+        "tourist",
+        "visitors",
+        "travel",
+        "destinations"
+      ],
+      "place": [
+        "destination",
+        "destinations",
+        "site",
+        "sites"
+      ],
+      "places": [
+        "destination",
+        "destinations",
+        "site",
+        "sites"
+      ]
+    }
+  },
+  "providers": {
+    "default_task_provider": "extractive",
+    "openai": {
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "",
+      "model": "gpt-4o-mini"
+    },
+    "anthropic": {
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key": "",
+      "model": "claude-3-5-sonnet-latest"
+    },
+    "local": {
+      "base_url": "http://127.0.0.1:8081/v1",
+      "model": "local-model"
+    }
+  },
+  "security": {
+    "bootstrap_api_key": "dev-user-key",
+    "admin_api_key": "dev-admin-key"
+  },
+  "features": {
+    "ocr": false,
+    "vision": false
+  },
+  "sources": [
+    {
+      "id": "wikipedia-nepal",
+      "kind": "http",
+      "location": "http://en.wikipedia.org/wiki/Nepal",
+      "enabled": true,
+      "options": {
+        "user_agent": "oarkflow-gpt-example/0.1 (educational RAG ingestion)",
+        "max_bytes": "16777216",
+        "acl": "default,admin"
+      }
+    }
+  ]
+}

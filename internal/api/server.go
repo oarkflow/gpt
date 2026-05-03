@@ -1,0 +1,380 @@
+package api
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/pprof"
+	"github.com/gofiber/fiber/v3/middleware/recover"
+	"github.com/oarkflow/gpt/internal/config"
+	"github.com/oarkflow/gpt/internal/domain"
+	"github.com/oarkflow/gpt/internal/inference"
+	"github.com/oarkflow/gpt/internal/ingest"
+	"github.com/oarkflow/gpt/internal/model"
+	"github.com/oarkflow/gpt/internal/rag"
+	"github.com/oarkflow/gpt/internal/security"
+	"github.com/oarkflow/gpt/internal/session"
+	oarksse "github.com/oarkflow/sse"
+)
+
+type Options struct {
+	Config    *config.Config
+	Logger    *slog.Logger
+	Chat      *session.Service
+	Index     *rag.Index
+	Ingestor  *ingest.Service
+	Auth      *security.AuthStore
+	Providers *model.Registry
+	Inference *inference.Engine
+}
+
+type Server struct {
+	cfg       *config.Config
+	logger    *slog.Logger
+	chat      *session.Service
+	index     *rag.Index
+	ingestor  *ingest.Service
+	auth      *security.AuthStore
+	providers *model.Registry
+	inference *inference.Engine
+	app       *fiber.App
+	sseHub    *oarksse.Hub
+}
+
+type principal struct {
+	Name    string
+	IsAdmin bool
+}
+
+func New(opts Options) *Server {
+	s := &Server{
+		cfg:       opts.Config,
+		logger:    opts.Logger,
+		chat:      opts.Chat,
+		index:     opts.Index,
+		ingestor:  opts.Ingestor,
+		auth:      opts.Auth,
+		providers: opts.Providers,
+		inference: opts.Inference,
+		sseHub: oarksse.NewHub(oarksse.HubOptions{
+			StickySize:        32,
+			ClientBufferSize:  128,
+			HeartbeatInterval: 20 * time.Second,
+			MaxEventBytes:     256 * 1024,
+			Logger:            opts.Logger,
+		}),
+	}
+	app := fiber.New(fiber.Config{
+		ReadTimeout:  opts.Config.Server.ReadTimeout,
+		WriteTimeout: opts.Config.Server.WriteTimeout,
+		ErrorHandler: func(c fiber.Ctx, err error) error {
+			code := fiber.StatusInternalServerError
+			var fiberErr *fiber.Error
+			if errors.As(err, &fiberErr) {
+				code = fiberErr.Code
+			}
+			return c.Status(code).JSON(fiber.Map{"error": err.Error()})
+		},
+	})
+	app.Use(recover.New())
+	app.Use(s.requestID)
+	app.Get("/events", oarksse.Handler(s.sseHub, oarksse.HandlerOptions{Logger: opts.Logger}))
+	app.Get("/events/health", oarksse.HealthHandler())
+	app.Get("/events/ready", oarksse.ReadinessHandler(s.sseHub, nil))
+	app.Post("/v1/chat/completions", s.withAuth(s.handleChat))
+	app.Post("/v1/completions", s.withAuth(s.handleCompletion))
+	app.Get("/v1/models", s.withAuth(s.handleModels))
+	app.Post("/v1/search", s.withAuth(s.handleSearch))
+	app.Post("/v1/ingest/files", s.withAdmin(s.handleIngestFiles))
+	app.Post("/v1/ingest/sources", s.withAdmin(s.handleIngestSource))
+	app.Get("/v1/ingest/vendors", s.withAuth(s.handleIngestVendors))
+	app.Get("/v1/sources", s.withAuth(s.handleSources))
+	app.Get("/health/live", s.handleLive)
+	app.Get("/health/ready", s.handleReady)
+	app.Get("/metrics", s.handleMetrics)
+	app.Get("/admin/inference", s.withAdmin(s.handleInferenceStatus))
+	app.Post("/admin/reindex", s.withAdmin(s.handleReindex))
+	app.Post("/admin/index/compact", s.withAdmin(s.handleCompactIndex))
+	app.Post("/admin/connectors/:id/sync", s.withAdmin(s.handleConnectorSync))
+	app.Use("/debug/pprof", pprof.New())
+	s.app = app
+	return s
+}
+
+func (s *Server) Run(ctx context.Context) error {
+	errCh := make(chan error, 1)
+	go func() {
+		if err := s.app.Listen(s.cfg.Server.Addr); err != nil {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+	select {
+	case <-ctx.Done():
+		s.sseHub.Stop()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.cfg.Server.ShutdownWait)
+		defer cancel()
+		return s.app.ShutdownWithContext(shutdownCtx)
+	case err := <-errCh:
+		return err
+	}
+}
+
+func (s *Server) Doctor(ctx context.Context) error {
+	if len(s.providers.Names()) == 0 {
+		return errors.New("no providers registered")
+	}
+	if err := s.inference.Health(ctx); err != nil {
+		return err
+	}
+	_, err := s.ingestor.ListSources(ctx)
+	return err
+}
+
+func (s *Server) withAuth(next func(fiber.Ctx, principal) error) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		name, isAdmin, err := s.auth.AuthorizeHeader(c.Context(), c.Get("Authorization"))
+		if err != nil {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": err.Error()})
+		}
+		return next(c, principal{Name: name, IsAdmin: isAdmin})
+	}
+}
+
+func (s *Server) withAdmin(next func(fiber.Ctx, principal) error) fiber.Handler {
+	return s.withAuth(func(c fiber.Ctx, p principal) error {
+		if !p.IsAdmin {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "admin key required"})
+		}
+		return next(c, p)
+	})
+}
+
+func (s *Server) handleChat(c fiber.Ctx, p principal) error {
+	var req struct {
+		Model    string `json:"model"`
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+		Stream bool `json:"stream"`
+	}
+	if err := c.Bind().Body(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+	messages := make([]domain.Message, 0, len(req.Messages))
+	for _, m := range req.Messages {
+		messages = append(messages, domain.Message{Role: m.Role, Content: m.Content, Time: time.Now().UTC()})
+	}
+	if req.Stream {
+		return s.streamChat(c, req.Model, messages, p)
+	}
+	resp, err := s.chat.Chat(c.Context(), session.ChatRequest{Model: req.Model, Messages: messages, APIKeyACL: aclForPrincipal(p)})
+	if err != nil {
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(fiber.Map{
+		"id":     "chatcmpl-bootstrap",
+		"object": "chat.completion",
+		"model":  resp.Model,
+		"choices": []any{fiber.Map{
+			"index": 0,
+			"message": fiber.Map{
+				"role":    "assistant",
+				"content": resp.Content,
+			},
+		}},
+		"citations":    resp.Citations,
+		"tool_results": resp.Tools,
+		"api_key":      p.Name,
+		"is_admin":     p.IsAdmin,
+	})
+}
+
+func (s *Server) streamChat(c fiber.Ctx, modelName string, messages []domain.Message, p principal) error {
+	events, citations, err := s.chat.StreamChat(c.Context(), session.ChatRequest{Model: modelName, Messages: messages, APIKeyACL: aclForPrincipal(p)})
+	if err != nil {
+		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
+	}
+	c.Set("Content-Type", "text/event-stream")
+	c.Set("Cache-Control", "no-cache")
+	c.Set("Connection", "keep-alive")
+	return c.SendStreamWriter(func(w *bufio.Writer) {
+		writeSSE(w, "citations", fiber.Map{"citations": citations})
+		for event := range events {
+			if event.Error != nil {
+				writeSSE(w, "error", fiber.Map{"error": event.Error.Error()})
+				return
+			}
+			if event.Done {
+				writeRawSSE(w, "data: [DONE]\n\n")
+				return
+			}
+			payload := fiber.Map{
+				"choices": []any{fiber.Map{
+					"delta": fiber.Map{"content": event.Delta},
+				}},
+			}
+			writeSSE(w, "message", payload)
+			s.sseHub.Broadcast(oarksse.NewEvent("chat.delta", toJSON(payload)).WithTopic("chat"))
+		}
+		writeRawSSE(w, "data: [DONE]\n\n")
+	})
+}
+
+func (s *Server) handleCompletion(c fiber.Ctx, p principal) error {
+	return s.handleChat(c, p)
+}
+
+func (s *Server) handleModels(c fiber.Ctx, p principal) error {
+	models := make([]fiber.Map, 0, len(s.providers.Names()))
+	for _, provider := range s.providers.Names() {
+		models = append(models, fiber.Map{"id": provider, "object": "model"})
+	}
+	return c.JSON(fiber.Map{"data": models})
+}
+
+func (s *Server) handleSearch(c fiber.Ctx, p principal) error {
+	var req struct {
+		Query string `json:"query"`
+		Limit int    `json:"limit"`
+	}
+	if err := c.Bind().Body(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+	results, err := s.index.Search(c.Context(), req.Query, req.Limit, aclForPrincipal(p))
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(fiber.Map{"data": results})
+}
+
+func (s *Server) handleIngestFiles(c fiber.Ctx, p principal) error {
+	return s.handleIngestSource(c, p)
+}
+
+func (s *Server) handleIngestSource(c fiber.Ctx, p principal) error {
+	var req struct {
+		SourceID string `json:"source_id"`
+	}
+	if err := c.Bind().Body(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+	if err := s.ingestor.SyncSource(c.Context(), req.SourceID); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(fiber.Map{"ok": true})
+}
+
+func (s *Server) handleSources(c fiber.Ctx, p principal) error {
+	sources, err := s.ingestor.ListSources(c.Context())
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(fiber.Map{"data": sources})
+}
+
+func (s *Server) handleIngestVendors(c fiber.Ctx, p principal) error {
+	return c.JSON(fiber.Map{"data": s.ingestor.Vendors()})
+}
+
+func (s *Server) handleLive(c fiber.Ctx) error {
+	return c.JSON(fiber.Map{"status": "live"})
+}
+
+func (s *Server) handleReady(c fiber.Ctx) error {
+	if err := s.inference.Health(c.Context()); err != nil {
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "not-ready", "error": err.Error()})
+	}
+	return c.JSON(fiber.Map{"status": "ready", "providers": s.providers.Names()})
+}
+
+func (s *Server) handleMetrics(c fiber.Ctx) error {
+	c.Set("Content-Type", "text/plain; version=0.0.4")
+	indexStats := s.index.Stats()
+	inferenceStats := s.inference.Snapshot()
+	return c.SendString(fmt.Sprintf(
+		"gpt_registered_providers %d\n"+
+			"gpt_index_documents %d\n"+
+			"gpt_index_chunks %d\n"+
+			"gpt_index_terms %d\n"+
+			"gpt_inference_active %d\n"+
+			"gpt_inference_started %d\n"+
+			"gpt_inference_completed %d\n"+
+			"gpt_inference_failed %d\n"+
+			"%s",
+		len(s.providers.Names()),
+		indexStats.Documents,
+		indexStats.Chunks,
+		indexStats.Terms,
+		inferenceStats.Active,
+		inferenceStats.Started,
+		inferenceStats.Completed,
+		inferenceStats.Failed,
+		oarksse.MetricsText(s.sseHub, nil),
+	))
+}
+
+func (s *Server) handleInferenceStatus(c fiber.Ctx, p principal) error {
+	return c.JSON(s.inference.Snapshot())
+}
+
+func (s *Server) handleReindex(c fiber.Ctx, p principal) error {
+	if err := s.index.Rebuild(c.Context()); err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(fiber.Map{"ok": true})
+}
+
+func (s *Server) handleCompactIndex(c fiber.Ctx, p principal) error {
+	if err := s.index.Compact(c.Context()); err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(fiber.Map{"ok": true, "stats": s.index.Stats()})
+}
+
+func (s *Server) handleConnectorSync(c fiber.Ctx, p principal) error {
+	id := strings.TrimSpace(c.Params("id"))
+	if id == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "missing connector id"})
+	}
+	if err := s.ingestor.SyncSource(c.Context(), id); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(fiber.Map{"ok": true, "source_id": id})
+}
+
+func (s *Server) requestID(c fiber.Ctx) error {
+	if c.Get("X-Request-Id") == "" {
+		c.Set("X-Request-Id", fmt.Sprintf("req_%d", time.Now().UnixNano()))
+	}
+	return c.Next()
+}
+
+func writeSSE(w *bufio.Writer, eventType string, payload any) {
+	writeRawSSE(w, string(oarksse.NewEvent(eventType, toJSON(payload)).Encode()))
+}
+
+func writeRawSSE(w *bufio.Writer, payload string) {
+	_, _ = w.WriteString(payload)
+	_ = w.Flush()
+}
+
+func aclForPrincipal(p principal) []string {
+	if p.IsAdmin {
+		return nil
+	}
+	return []string{p.Name}
+}
+
+func toJSON(v any) string {
+	data, _ := json.Marshal(v)
+	return string(data)
+}

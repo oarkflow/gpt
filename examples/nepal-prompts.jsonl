@@ -1,0 +1,4 @@
+{"model":"extractive","messages":[{"role":"user","content":"Using only the indexed source context, what is the capital of Nepal? Include a citation."}],"stream":false}
+{"model":"extractive","messages":[{"role":"user","content":"What is the area of Nepal? Answer only from retrieved context."}],"stream":false}
+{"model":"extractive","messages":[{"role":"user","content":"What are tourist places or tourist-relevant places in Nepal from the source context?"}],"stream":false}
+{"model":"extractive","messages":[{"role":"user","content":"What countries border Nepal? Answer only if the retrieved source supports it."}],"stream":false}
