@@ -168,6 +168,54 @@ func TestBuildGroundedPromptIncludesOnlySelectedContextAndRules(t *testing.T) {
 	}
 }
 
+func TestResolveResponseFormatInfersAndPrefersExplicit(t *testing.T) {
+	inferred := resolveResponseFormat(model.ResponseFormat{}, "Answer as JSON with the key facts")
+	if inferred.Format != model.FormatJSON {
+		t.Fatalf("expected inferred json format, got %#v", inferred)
+	}
+	explicit := resolveResponseFormat(model.ResponseFormat{Format: model.FormatCSV, Intent: "export"}, "Answer as JSON")
+	if explicit.Format != model.FormatCSV || explicit.Intent != "export" {
+		t.Fatalf("expected explicit format to win, got %#v", explicit)
+	}
+	summary := resolveResponseFormat(model.ResponseFormat{}, "Summarize the document")
+	if summary.Format != model.FormatSummary || summary.Intent != "summarize" {
+		t.Fatalf("expected summary format and intent, got %#v", summary)
+	}
+}
+
+func TestBuildGroundedPromptIncludesFormatInstructions(t *testing.T) {
+	tests := []struct {
+		name   string
+		format string
+		want   string
+	}{
+		{name: "json", format: model.FormatJSON, want: "Return valid JSON only"},
+		{name: "csv", format: model.FormatCSV, want: "Return CSV text only with a header row"},
+		{name: "table", format: model.FormatTable, want: "Return a markdown table"},
+		{name: "bullets", format: model.FormatBullets, want: "Return a bullet list"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prompt := buildGroundedPrompt(promptInput{
+				Query:    "Capital of Nepal",
+				Intent:   "factoid",
+				MaxChars: 500,
+				Format:   model.ResponseFormat{Format: tc.format},
+				Results: []domain.SearchResult{{
+					Score:    9.2,
+					Chunk:    domain.Chunk{Text: "Kathmandu is the capital of Nepal.", Metadata: map[string]string{}},
+					Citation: domain.Citation{SourceID: "wiki", Title: "Nepal / Capital", URI: "memory://nepal"},
+				}},
+			})
+			for _, want := range []string{"Answer only from the provided context blocks.", "### OUTPUT FORMAT", tc.want} {
+				if !strings.Contains(prompt, want) {
+					t.Fatalf("expected prompt to contain %q, got:\n%s", want, prompt)
+				}
+			}
+		})
+	}
+}
+
 func TestRetrievalIntentAndLimitUsesOnlyConfiguredRules(t *testing.T) {
 	intent, limit := retrievalIntentAndLimit("Capital of Nepal", &config.Config{RAG: config.RAGConfig{TopK: 7}})
 	if intent != "unknown" || limit != 7 {

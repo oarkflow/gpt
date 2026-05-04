@@ -200,9 +200,16 @@ func (s *Server) handleChat(c fiber.Ctx, p principal) error {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		Stream     bool     `json:"stream"`
-		DatasetIDs []string `json:"dataset_ids"`
-		SourceIDs  []string `json:"source_ids"`
+		Stream         bool           `json:"stream"`
+		DatasetIDs     []string       `json:"dataset_ids"`
+		SourceIDs      []string       `json:"source_ids"`
+		Format         string         `json:"format"`
+		Intent         string         `json:"intent"`
+		FormatOptions  map[string]any `json:"format_options"`
+		ResponseFormat struct {
+			Type       string `json:"type"`
+			JSONSchema any    `json:"json_schema"`
+		} `json:"response_format"`
 	}
 	if err := c.Bind().Body(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
@@ -211,10 +218,11 @@ func (s *Server) handleChat(c fiber.Ctx, p principal) error {
 	for _, m := range req.Messages {
 		messages = append(messages, domain.Message{Role: m.Role, Content: m.Content, Time: time.Now().UTC()})
 	}
+	responseFormat := chatResponseFormat(req.Format, req.Intent, req.FormatOptions, req.ResponseFormat.Type, req.ResponseFormat.JSONSchema)
 	if req.Stream {
-		return s.streamChat(c, req.Model, messages, p, req.DatasetIDs, req.SourceIDs)
+		return s.streamChat(c, req.Model, messages, p, req.DatasetIDs, req.SourceIDs, responseFormat)
 	}
-	resp, err := s.chat.Chat(c.Context(), session.ChatRequest{Model: req.Model, Messages: messages, APIKeyACL: aclForPrincipal(p), DatasetIDs: req.DatasetIDs, SourceIDs: req.SourceIDs})
+	resp, err := s.chat.Chat(c.Context(), session.ChatRequest{Model: req.Model, Messages: messages, APIKeyACL: aclForPrincipal(p), DatasetIDs: req.DatasetIDs, SourceIDs: req.SourceIDs, Format: responseFormat})
 	if err != nil {
 		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
 	}
@@ -237,8 +245,21 @@ func (s *Server) handleChat(c fiber.Ctx, p principal) error {
 	})
 }
 
-func (s *Server) streamChat(c fiber.Ctx, modelName string, messages []domain.Message, p principal, datasetIDs, sourceIDs []string) error {
-	events, citations, err := s.chat.StreamChat(c.Context(), session.ChatRequest{Model: modelName, Messages: messages, APIKeyACL: aclForPrincipal(p), DatasetIDs: datasetIDs, SourceIDs: sourceIDs})
+func chatResponseFormat(format, intent string, options map[string]any, openAIType string, schema any) model.ResponseFormat {
+	responseFormat := model.ResponseFormat{Format: format, Intent: intent, Options: options, Schema: schema}
+	switch strings.ToLower(strings.TrimSpace(openAIType)) {
+	case "json_object":
+		responseFormat.Format = model.FormatJSON
+	case "text":
+		if responseFormat.Format == "" {
+			responseFormat.Format = model.FormatText
+		}
+	}
+	return responseFormat
+}
+
+func (s *Server) streamChat(c fiber.Ctx, modelName string, messages []domain.Message, p principal, datasetIDs, sourceIDs []string, format model.ResponseFormat) error {
+	events, citations, err := s.chat.StreamChat(c.Context(), session.ChatRequest{Model: modelName, Messages: messages, APIKeyACL: aclForPrincipal(p), DatasetIDs: datasetIDs, SourceIDs: sourceIDs, Format: format})
 	if err != nil {
 		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
 	}

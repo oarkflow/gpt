@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -24,6 +25,58 @@ func TestExtractiveProviderReturnsMostRelevantEvidenceBlock(t *testing.T) {
 	}
 	if strings.Contains(resp.Content, "deployment status") {
 		t.Fatalf("expected only the selected evidence block, got %q", resp.Content)
+	}
+}
+
+func TestExtractiveProviderFormatsAnswerAsBulletsTableJSONAndCSV(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	base := CompletionRequest{
+		Query: "storage capacity owner status",
+		Messages: []domain.Message{
+			{Role: "system", Content: "Context:\n[source-b] Capacity report\nStorage capacity: 12 TB. Owner: Platform Team. Status: production."},
+			{Role: "user", Content: "storage capacity owner status"},
+		},
+	}
+	tests := []struct {
+		name   string
+		format string
+		check  func(*testing.T, string)
+	}{
+		{name: "bullets", format: FormatBullets, check: func(t *testing.T, got string) {
+			if !strings.HasPrefix(got, "- ") || !strings.Contains(got, "\n- Owner: Platform Team.") {
+				t.Fatalf("expected bullet list, got %q", got)
+			}
+		}},
+		{name: "table", format: FormatTable, check: func(t *testing.T, got string) {
+			if !strings.HasPrefix(got, "| Item | Detail |") || !strings.Contains(got, "| 1 | Storage capacity: 12 TB.") {
+				t.Fatalf("expected markdown table, got %q", got)
+			}
+		}},
+		{name: "json", format: FormatJSON, check: func(t *testing.T, got string) {
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(got), &payload); err != nil {
+				t.Fatalf("expected valid json, got %q: %v", got, err)
+			}
+			if !strings.Contains(payload["answer"].(string), "Storage capacity: 12 TB") {
+				t.Fatalf("expected grounded answer in json, got %#v", payload)
+			}
+		}},
+		{name: "csv", format: FormatCSV, check: func(t *testing.T, got string) {
+			if !strings.HasPrefix(got, "item,detail\n") || !strings.Contains(got, "1,Storage capacity: 12 TB.") {
+				t.Fatalf("expected csv, got %q", got)
+			}
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := base
+			req.Format = ResponseFormat{Format: tc.format}
+			resp, err := provider.Complete(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.check(t, resp.Content)
+		})
 	}
 }
 

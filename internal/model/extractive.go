@@ -34,7 +34,7 @@ func (p extractiveProvider) Complete(ctx context.Context, req CompletionRequest)
 	}
 	return CompletionResponse{
 		Model:   p.name,
-		Content: extractiveEvidence(query, answerQuery, latestUserContent(req.Messages), extractSystemContext(req.Messages)),
+		Content: FormatAnswer(extractiveEvidence(query, answerQuery, latestUserContent(req.Messages), extractSystemContext(req.Messages)), req.Format),
 	}, nil
 }
 

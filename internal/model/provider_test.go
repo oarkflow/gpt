@@ -1,6 +1,15 @@
 package model
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/oarkflow/gpt/internal/config"
+	"github.com/oarkflow/gpt/internal/domain"
+)
 
 func TestParseOpenAIChatToolCalls(t *testing.T) {
 	resp, err := parseOpenAIChat([]byte(`{
@@ -42,5 +51,30 @@ func TestParseAnthropicToolUse(t *testing.T) {
 	}
 	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Arguments["query"] != "Kathmandu" {
 		t.Fatalf("unexpected tool calls %#v", resp.ToolCalls)
+	}
+}
+
+func TestOpenAIProviderSendsJSONResponseFormat(t *testing.T) {
+	var requestBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
+			t.Fatal(err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"test","choices":[{"message":{"content":"{\"answer\":\"Kathmandu\"}"}}]}`))
+	}))
+	defer server.Close()
+
+	provider := NewOpenAIProvider("openai", config.ProviderConfig{BaseURL: server.URL, Model: "test"})
+	_, err := provider.Complete(context.Background(), CompletionRequest{
+		Messages: []domain.Message{{Role: "user", Content: "Capital of Nepal"}},
+		Format:   ResponseFormat{Format: FormatJSON},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	format, ok := requestBody["response_format"].(map[string]any)
+	if !ok || format["type"] != "json_object" {
+		t.Fatalf("expected json response_format, got %#v", requestBody["response_format"])
 	}
 }

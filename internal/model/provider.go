@@ -27,12 +27,31 @@ type CompletionRequest struct {
 	Tools       []ToolSchema     `json:"tools,omitempty"`
 	System      string           `json:"system,omitempty"`
 	Temperature float64          `json:"temperature,omitempty"`
+	Format      ResponseFormat   `json:"format,omitempty"`
 }
 
 type ToolSchema struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Schema      any    `json:"schema"`
+}
+
+const (
+	FormatAuto         = "auto"
+	FormatText         = "text"
+	FormatSummary      = "summary"
+	FormatBullets      = "bullets"
+	FormatNumberedList = "numbered_list"
+	FormatTable        = "table"
+	FormatJSON         = "json"
+	FormatCSV          = "csv"
+)
+
+type ResponseFormat struct {
+	Format  string         `json:"format,omitempty"`
+	Intent  string         `json:"intent,omitempty"`
+	Schema  any            `json:"schema,omitempty"`
+	Options map[string]any `json:"options,omitempty"`
 }
 
 type CompletionResponse struct {
@@ -109,13 +128,17 @@ func NewOpenAIProvider(name string, cfg config.ProviderConfig) ModelProvider {
 			for _, m := range req.Messages {
 				msgs = append(msgs, map[string]string{"role": m.Role, "content": m.Content})
 			}
-			return map[string]any{
+			body := map[string]any{
 				"model":       choose(req.Model, cfg.Model),
 				"messages":    msgs,
 				"stream":      req.Stream,
 				"max_tokens":  req.MaxTokens,
 				"temperature": req.Temperature,
 			}
+			if NormalizeResponseFormat(req.Format).Format == FormatJSON {
+				body["response_format"] = map[string]any{"type": "json_object"}
+			}
+			return body
 		},
 		parse:    parseOpenAIChat,
 		parseSSE: parseOpenAIStreamEvent,

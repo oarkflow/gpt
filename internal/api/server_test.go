@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/oarkflow/gpt/internal/config"
@@ -87,6 +88,73 @@ func TestChatReturnsTokenUsage(t *testing.T) {
 	}
 	if payload.Usage.Intent != "unknown" || payload.Usage.RetrievalConfidence <= 0 {
 		t.Fatalf("expected intent and confidence usage, got %#v", payload.Usage)
+	}
+}
+
+func TestChatAcceptsOpenAIJSONResponseFormat(t *testing.T) {
+	server := testServer(t)
+	body := bytes.NewBufferString(`{"model":"extractive","messages":[{"role":"user","content":"Capital of Nepal"}],"response_format":{"type":"json_object"}}`)
+	req, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions", body)
+	req.Header.Set("Authorization", "Bearer dev-user-key")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := server.app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected chat 200, got %d: %s", resp.StatusCode, payload)
+	}
+	var payload struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage session.Usage `json:"usage"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Usage.ResponseFormat != model.FormatJSON {
+		t.Fatalf("expected json usage format, got %#v", payload.Usage)
+	}
+	var content map[string]any
+	if err := json.Unmarshal([]byte(payload.Choices[0].Message.Content), &content); err != nil {
+		t.Fatalf("expected valid json content, got %q: %v", payload.Choices[0].Message.Content, err)
+	}
+}
+
+func TestChatAcceptsNativeCSVFormat(t *testing.T) {
+	server := testServer(t)
+	body := bytes.NewBufferString(`{"model":"extractive","format":"csv","intent":"export","messages":[{"role":"user","content":"Capital of Nepal"}]}`)
+	req, _ := http.NewRequest(http.MethodPost, "/v1/chat/completions", body)
+	req.Header.Set("Authorization", "Bearer dev-user-key")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := server.app.Test(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		payload, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected chat 200, got %d: %s", resp.StatusCode, payload)
+	}
+	var payload struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage session.Usage `json:"usage"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Usage.ResponseFormat != model.FormatCSV || payload.Usage.ResponseIntent != "export" {
+		t.Fatalf("expected csv export usage, got %#v", payload.Usage)
+	}
+	if !strings.HasPrefix(payload.Choices[0].Message.Content, "item,detail\n") {
+		t.Fatalf("expected csv content, got %q", payload.Choices[0].Message.Content)
 	}
 }
 
@@ -216,6 +284,7 @@ func testServer(t *testing.T) *Server {
 		t.Fatal(err)
 	}
 	providers := model.NewRegistry()
+	providers.Register(model.NewExtractiveProvider("extractive"))
 	providers.Register(model.NewLocalProvider("local-gguf", cfg.Providers.Local))
 	engine := inference.NewEngine(cfg.Inference, providers)
 	auth, err := security.NewAuthStore(meta, cfg.Security)

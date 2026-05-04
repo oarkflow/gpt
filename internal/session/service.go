@@ -71,6 +71,7 @@ type ChatRequest struct {
 	APIKeyACL  []string
 	DatasetIDs []string
 	SourceIDs  []string
+	Format     model.ResponseFormat
 }
 
 type ChatResponse struct {
@@ -99,6 +100,8 @@ type Usage struct {
 	SelectedEvidence    int      `json:"selected_evidence_count,omitempty"`
 	JudgeUsed           bool     `json:"judge_used,omitempty"`
 	AnswerConfidence    float64  `json:"answer_confidence,omitempty"`
+	ResponseFormat      string   `json:"response_format,omitempty"`
+	ResponseIntent      string   `json:"response_intent,omitempty"`
 }
 
 const notFoundAnswer = "This information was not found in the ingested data."
@@ -117,6 +120,7 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest) (ChatResponse, erro
 	usage.AnswerType = analysis.AnswerType
 	if choose(completion.Model, "extractive") == "extractive" {
 		if answer, selected, evidenceUsage, ok := s.answerExtractiveFromEvidenceLoop(ctx, req, userQuery, analysis, results); ok {
+			answer = model.FormatAnswer(answer, completion.Format)
 			usage.EvidenceLoopCount = evidenceUsage.loopCount
 			usage.SelectedEvidence = len(selected)
 			usage.AnswerConfidence = evidenceUsage.confidence
@@ -145,6 +149,9 @@ func (s *Service) Chat(ctx context.Context, req ChatRequest) (ChatResponse, erro
 		if judged, ok := s.judgeExtractiveAnswer(ctx, userQuery, completion); ok {
 			resp.Content = judged
 		}
+	}
+	if completion.Format.Format == model.FormatJSON {
+		resp.Content = model.EnsureJSONContent(resp.Content)
 	}
 	toolCalls := append([]domain.ToolCall{}, resp.ToolCalls...)
 	toolCalls = append(toolCalls, tools.ExtractToolCalls(resp.Content)...)
@@ -203,6 +210,7 @@ func (s *Service) StreamChat(ctx context.Context, req ChatRequest) (<-chan model
 
 func (s *Service) prepareCompletion(ctx context.Context, req ChatRequest) (model.CompletionRequest, []domain.Citation, []domain.SearchResult, string, Usage, error) {
 	userQuery := latestUser(req.Messages)
+	responseFormat := resolveResponseFormat(req.Format, userQuery)
 	query := expandRetrievalQuery(userQuery, s.cfg)
 	queries := expandedRetrievalQueries(userQuery, s.cfg)
 	answerQuery := expandAnswerQuery(userQuery, s.cfg)
@@ -220,6 +228,7 @@ func (s *Service) prepareCompletion(ctx context.Context, req ChatRequest) (model
 		Intent:        intent,
 		LowConfidence: lowConfidence,
 		MaxChars:      maxContextChars(s.cfg),
+		Format:        responseFormat,
 	})
 	systemContent := contextText
 	all := append([]domain.Message{}, req.Messages...)
@@ -243,6 +252,8 @@ func (s *Service) prepareCompletion(ctx context.Context, req ChatRequest) (model
 		RetrievalConfidence: confidence,
 		LowConfidence:       lowConfidence,
 		Intent:              string(intent),
+		ResponseFormat:      responseFormat.Format,
+		ResponseIntent:      responseFormat.Intent,
 	}
 	return model.CompletionRequest{
 		Model:       req.Model,
@@ -250,6 +261,7 @@ func (s *Service) prepareCompletion(ctx context.Context, req ChatRequest) (model
 		AnswerQuery: answerQuery,
 		Messages:    all,
 		System:      strictSystemPrompt(s.cfg),
+		Format:      responseFormat,
 	}, citations, results, userQuery, usage, nil
 }
 
@@ -1427,6 +1439,55 @@ type promptInput struct {
 	Intent        string
 	LowConfidence bool
 	MaxChars      int
+	Format        model.ResponseFormat
+}
+
+func resolveResponseFormat(requested model.ResponseFormat, query string) model.ResponseFormat {
+	requested.Format = strings.ToLower(strings.TrimSpace(requested.Format))
+	requested.Intent = strings.ToLower(strings.TrimSpace(requested.Intent))
+	if requested.Format == "" || requested.Format == model.FormatAuto {
+		requested.Format = inferResponseFormat(query)
+	}
+	if requested.Intent == "" {
+		requested.Intent = inferResponseIntent(query, requested.Format)
+	}
+	return model.NormalizeResponseFormat(requested)
+}
+
+func inferResponseFormat(query string) string {
+	normalized := " " + strings.ToLower(strings.Join(strings.Fields(query), " ")) + " "
+	switch {
+	case strings.Contains(normalized, " json ") || strings.Contains(normalized, " as json ") || strings.Contains(normalized, " valid json "):
+		return model.FormatJSON
+	case strings.Contains(normalized, " csv ") || strings.Contains(normalized, " as csv ") || strings.Contains(normalized, " comma separated "):
+		return model.FormatCSV
+	case strings.Contains(normalized, " table ") || strings.Contains(normalized, " tabulate ") || strings.Contains(normalized, " tabulated "):
+		return model.FormatTable
+	case strings.Contains(normalized, " numbered list ") || strings.Contains(normalized, " ordered list "):
+		return model.FormatNumberedList
+	case strings.Contains(normalized, " bullet list ") || strings.Contains(normalized, " bullets ") || strings.Contains(normalized, " bullet points "):
+		return model.FormatBullets
+	case strings.Contains(normalized, " summarize ") || strings.Contains(normalized, " summary ") || strings.Contains(normalized, " tl;dr "):
+		return model.FormatSummary
+	default:
+		return model.FormatText
+	}
+}
+
+func inferResponseIntent(query, format string) string {
+	normalized := " " + strings.ToLower(strings.Join(strings.Fields(query), " ")) + " "
+	switch {
+	case strings.Contains(normalized, " compare ") || strings.Contains(normalized, " comparison "):
+		return "compare"
+	case strings.Contains(normalized, " extract ") || strings.Contains(normalized, " fields "):
+		return "extract_fields"
+	case format == model.FormatCSV || strings.Contains(normalized, " export "):
+		return "export"
+	case format == model.FormatSummary || strings.Contains(normalized, " summarize ") || strings.Contains(normalized, " summary "):
+		return "summarize"
+	default:
+		return ""
+	}
 }
 
 func retrievalIntentAndLimit(query string, cfg *config.Config) (string, int) {
@@ -1504,8 +1565,32 @@ func buildGroundedPrompt(input promptInput) string {
 		b.WriteString(block)
 		remaining -= len(block)
 	}
+	if instructions := responseFormatInstructions(input.Format); instructions != "" {
+		b.WriteString("\n\n### OUTPUT FORMAT\n")
+		b.WriteString(instructions)
+	}
 	fmt.Fprintf(&b, "### USER QUESTION\n%s\n\n### ANSWER\n", strings.TrimSpace(input.Query))
 	return b.String()
+}
+
+func responseFormatInstructions(format model.ResponseFormat) string {
+	format = model.NormalizeResponseFormat(format)
+	switch format.Format {
+	case model.FormatSummary:
+		return "Return a concise summary answer using only supported evidence.\n"
+	case model.FormatBullets:
+		return "Return a bullet list. Each bullet must be directly supported by the context.\n"
+	case model.FormatNumberedList:
+		return "Return a numbered list. Each item must be directly supported by the context.\n"
+	case model.FormatTable:
+		return "Return a markdown table. Do not use JSON or CSV unless explicitly requested.\n"
+	case model.FormatJSON:
+		return "Return valid JSON only. Do not wrap it in markdown fences and do not include prose outside the JSON.\n"
+	case model.FormatCSV:
+		return "Return CSV text only with a header row. Do not wrap it in markdown fences and do not include prose outside the CSV.\n"
+	default:
+		return ""
+	}
 }
 
 func strictSystemPrompt(cfg *config.Config) string {
