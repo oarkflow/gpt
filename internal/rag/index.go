@@ -48,6 +48,12 @@ type Stats struct {
 	SegmentBytes int64 `json:"segment_bytes"`
 }
 
+type SearchFilter struct {
+	ACL        []string
+	DatasetIDs []string
+	SourceIDs  []string
+}
+
 type ReloadSnapshot struct {
 	SegmentModTime time.Time `json:"segment_mod_time"`
 	MarkerModTime  time.Time `json:"marker_mod_time"`
@@ -107,24 +113,15 @@ func (i *Index) AddDocument(ctx context.Context, doc domain.Document) error {
 	doc.UpdatedAt = time.Now().UTC()
 	doc.ContentSHA = checksum(doc.Content)
 	chunks := enrichChunks(doc, ChunkDocument(doc), i.synonyms)
+	i.removeDocumentLocked(doc.ID)
 	i.docs[doc.ID] = doc
 	if err := i.docStore.Save(doc); err != nil {
 		return err
 	}
 	for _, chunk := range chunks {
 		i.chunks[chunk.ID] = chunk
-		seen := map[string]bool{}
-		for _, tok := range tokenize(indexableChunkText(chunk, i.synonyms)) {
-			if i.postings[tok] == nil {
-				i.postings[tok] = map[string]int{}
-			}
-			i.postings[tok][chunk.ID]++
-			if !seen[tok] {
-				i.docFreq[tok]++
-				seen[tok] = true
-			}
-		}
 	}
+	i.rebuildPostingsLocked()
 	if err := i.appendSegment(ctx, doc, chunks); err != nil {
 		return err
 	}
@@ -132,6 +129,10 @@ func (i *Index) AddDocument(ctx context.Context, doc domain.Document) error {
 }
 
 func (i *Index) Search(ctx context.Context, query string, limit int, acl []string) ([]domain.SearchResult, error) {
+	return i.SearchWithFilter(ctx, query, limit, SearchFilter{ACL: acl})
+}
+
+func (i *Index) SearchWithFilter(ctx context.Context, query string, limit int, filter SearchFilter) ([]domain.SearchResult, error) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	tokens := i.queryTokens(query)
@@ -154,7 +155,7 @@ func (i *Index) Search(ctx context.Context, query string, limit int, acl []strin
 		queryWeight := queryWeights[tok] * (1 + math.Log1p(float64(len([]rune(tok)))))
 		for chunkID, tf := range postings {
 			chunk := i.chunks[chunkID]
-			if !allowed(chunk.ACL, acl) {
+			if !allowedByFilter(chunk, filter) {
 				continue
 			}
 			dl := float64(len(tokenize(chunk.Text)))
@@ -172,7 +173,7 @@ func (i *Index) Search(ctx context.Context, query string, limit int, acl []strin
 		}
 	}
 	for chunkID, chunk := range i.chunks {
-		if !allowed(chunk.ACL, acl) {
+		if !allowedByFilter(chunk, filter) {
 			continue
 		}
 		if boost := i.sectionBoost(chunk, tokens, N); boost > 0 {
@@ -211,6 +212,10 @@ func (i *Index) Search(ctx context.Context, query string, limit int, acl []strin
 }
 
 func (i *Index) SearchMulti(ctx context.Context, queries []string, limit int, acl []string) ([]domain.SearchResult, error) {
+	return i.SearchMultiWithFilter(ctx, queries, limit, SearchFilter{ACL: acl})
+}
+
+func (i *Index) SearchMultiWithFilter(ctx context.Context, queries []string, limit int, filter SearchFilter) ([]domain.SearchResult, error) {
 	if len(queries) == 0 {
 		return nil, nil
 	}
@@ -221,7 +226,7 @@ func (i *Index) SearchMulti(ctx context.Context, queries []string, limit int, ac
 	scores := map[string]float64{}
 	best := map[string]domain.SearchResult{}
 	for _, query := range uniqueStrings(queries) {
-		results, err := i.Search(ctx, query, limit*4, acl)
+		results, err := i.SearchWithFilter(ctx, query, limit*4, filter)
 		if err != nil {
 			return nil, err
 		}
@@ -283,6 +288,35 @@ func diversifyRowsBySource(rows []scoreRow, best map[string]domain.SearchResult,
 	}
 	sort.Slice(selected, func(i, j int) bool { return selected[i].score > selected[j].score })
 	return selected
+}
+
+func allowedByFilter(chunk domain.Chunk, filter SearchFilter) bool {
+	if !allowed(chunk.ACL, filter.ACL) {
+		return false
+	}
+	if len(filter.SourceIDs) > 0 && !containsString(filter.SourceIDs, chunk.SourceID) {
+		return false
+	}
+	if len(filter.DatasetIDs) > 0 {
+		datasetID := strings.TrimSpace(chunk.Metadata["dataset_id"])
+		if datasetID == "" {
+			datasetID = chunk.SourceID
+		}
+		if !containsString(filter.DatasetIDs, datasetID) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsString(values []string, target string) bool {
+	target = strings.TrimSpace(target)
+	for _, value := range values {
+		if strings.TrimSpace(value) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func commonTerm(token string, docFreq int, totalChunks float64) bool {
@@ -612,6 +646,26 @@ func (i *Index) Stats() Stats {
 	}
 }
 
+func (i *Index) Document(id string) (domain.Document, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	doc, ok := i.docs[id]
+	return doc, ok
+}
+
+func (i *Index) DocumentsBySource(sourceID string) []domain.Document {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	var docs []domain.Document
+	for _, doc := range i.docs {
+		if doc.SourceID == sourceID {
+			docs = append(docs, doc)
+		}
+	}
+	sort.Slice(docs, func(a, b int) bool { return docs[a].URI < docs[b].URI })
+	return docs
+}
+
 func (i *Index) appendSegment(ctx context.Context, doc domain.Document, chunks []domain.Chunk) error {
 	f, err := os.OpenFile(i.segmentPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -651,23 +705,52 @@ func (i *Index) loadInto(docs map[string]domain.Document, chunks map[string]doma
 		if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
 			return err
 		}
+		removeDocumentFromMaps(row.Document.ID, docs, chunks)
 		docs[row.Document.ID] = row.Document
 		for _, chunk := range row.Chunks {
 			chunks[chunk.ID] = chunk
-			seen := map[string]bool{}
-			for _, tok := range tokenize(indexableChunkText(chunk, i.synonyms)) {
-				if postings[tok] == nil {
-					postings[tok] = map[string]int{}
-				}
-				postings[tok][chunk.ID]++
-				if !seen[tok] {
-					docFreq[tok]++
-					seen[tok] = true
-				}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	rebuildPostings(chunks, postings, docFreq, i.synonyms)
+	return nil
+}
+
+func (i *Index) removeDocumentLocked(id string) {
+	removeDocumentFromMaps(id, i.docs, i.chunks)
+}
+
+func removeDocumentFromMaps(id string, docs map[string]domain.Document, chunks map[string]domain.Chunk) {
+	delete(docs, id)
+	for chunkID, chunk := range chunks {
+		if chunk.DocumentID == id {
+			delete(chunks, chunkID)
+		}
+	}
+}
+
+func (i *Index) rebuildPostingsLocked() {
+	i.postings = map[string]map[string]int{}
+	i.docFreq = map[string]int{}
+	rebuildPostings(i.chunks, i.postings, i.docFreq, i.synonyms)
+}
+
+func rebuildPostings(chunks map[string]domain.Chunk, postings map[string]map[string]int, docFreq map[string]int, graph *SynonymGraph) {
+	for _, chunk := range chunks {
+		seen := map[string]bool{}
+		for _, tok := range tokenize(indexableChunkText(chunk, graph)) {
+			if postings[tok] == nil {
+				postings[tok] = map[string]int{}
+			}
+			postings[tok][chunk.ID]++
+			if !seen[tok] {
+				docFreq[tok]++
+				seen[tok] = true
 			}
 		}
 	}
-	return sc.Err()
 }
 
 func tokenize(input string) []string {

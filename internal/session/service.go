@@ -65,10 +65,12 @@ func NewService(opts Options) *Service {
 }
 
 type ChatRequest struct {
-	SessionID string
-	Model     string
-	Messages  []domain.Message
-	APIKeyACL []string
+	SessionID  string
+	Model      string
+	Messages   []domain.Message
+	APIKeyACL  []string
+	DatasetIDs []string
+	SourceIDs  []string
 }
 
 type ChatResponse struct {
@@ -205,7 +207,7 @@ func (s *Service) prepareCompletion(ctx context.Context, req ChatRequest) (model
 	queries := expandedRetrievalQueries(userQuery, s.cfg)
 	answerQuery := expandAnswerQuery(userQuery, s.cfg)
 	intent, limit := retrievalIntentAndLimit(userQuery, s.cfg)
-	results, err := s.index.SearchMulti(ctx, queries, limit, req.APIKeyACL)
+	results, err := s.index.SearchMultiWithFilter(ctx, queries, limit, rag.SearchFilter{ACL: req.APIKeyACL, DatasetIDs: req.DatasetIDs, SourceIDs: req.SourceIDs})
 	if err != nil {
 		return model.CompletionRequest{}, nil, nil, "", Usage{}, err
 	}
@@ -283,6 +285,8 @@ func analyzeQuestion(query string, cfg *config.Config) QuestionAnalysis {
 		switch {
 		case isYesNoQuestionText(query):
 			answerType = "boolean"
+		case looksLikeDescriptiveQuestion(query):
+			answerType = "descriptive"
 		case looksLikeValueListQuestion(query):
 			answerType = "value_list"
 		default:
@@ -320,7 +324,22 @@ func analyzeQuestion(query string, cfg *config.Config) QuestionAnalysis {
 	if len(entities) > 1 {
 		analysis.TargetEntities = []string{entities[1]}
 	}
-	analysis.RelationSurface, analysis.Constraints = relationAndConstraintsFromQuestion(query, analysis.AnswerType, analysis.SubjectEntities, analysis.TargetEntities)
+	if analysis.AnswerType == "descriptive" {
+		if subject, attribute := descriptiveSubjectAndAttribute(query); subject != "" || attribute != "" {
+			if subject != "" {
+				analysis.SubjectEntities = []string{subject}
+			}
+			if attribute != "" {
+				analysis.TargetEntities = []string{attribute}
+				analysis.RelationSurface = attribute
+				analysis.RelationTerms = lexicalTokens(attribute)
+				analysis.AnswerTerms = lexicalTokens(attribute)
+			}
+		}
+	}
+	if analysis.AnswerType != "descriptive" {
+		analysis.RelationSurface, analysis.Constraints = relationAndConstraintsFromQuestion(query, analysis.AnswerType, analysis.SubjectEntities, analysis.TargetEntities)
+	}
 	if analysis.AnswerType == "boolean" && analysis.RelationSurface != "" {
 		analysis.RelationTerms = lexicalTokens(analysis.RelationSurface)
 	}
@@ -369,6 +388,95 @@ func looksLikeValueListQuestion(query string) bool {
 		tokenSet[field] = true
 	}
 	return tokenSet["which"] || tokenSet["what"]
+}
+
+func looksLikeDescriptiveQuestion(query string) bool {
+	normalized := strings.ToLower(strings.Join(strings.Fields(query), " "))
+	return strings.HasPrefix(normalized, "describe ") ||
+		strings.HasPrefix(normalized, "explain ") ||
+		strings.HasPrefix(normalized, "tell me about ") ||
+		strings.HasPrefix(normalized, "what does ") ||
+		(strings.HasPrefix(normalized, "what is ") && strings.Contains(normalized, " like"))
+}
+
+func descriptiveSubjectAndAttribute(query string) (string, string) {
+	trimmed := strings.TrimSpace(query)
+	normalized := strings.ToLower(strings.Join(strings.Fields(trimmed), " "))
+	for _, prefix := range []string{"tell me about ", "describe ", "explain "} {
+		if !strings.HasPrefix(normalized, prefix) {
+			continue
+		}
+		body := strings.TrimSpace(trimmed[len(prefix):])
+		return subjectAttributeFromBody(body)
+	}
+	if strings.HasPrefix(normalized, "what does ") {
+		body := strings.TrimSpace(trimmed[len("what does "):])
+		body = trimTrailingQuestionPhrase(body, []string{"look like", "represent", "mean"})
+		return subjectAttributeFromBody(body)
+	}
+	if strings.HasPrefix(normalized, "what is ") && strings.Contains(normalized, " like") {
+		body := strings.TrimSpace(trimmed[len("what is "):])
+		body = trimTrailingQuestionPhrase(body, []string{"like"})
+		return subjectAttributeFromBody(body)
+	}
+	entities := namedEntitiesFromQuestion(query)
+	if len(entities) == 0 {
+		return "", ""
+	}
+	return entities[len(entities)-1], strings.Join(nonEntityQueryTerms(query), " ")
+}
+
+func subjectAttributeFromBody(body string) (string, string) {
+	body = strings.Trim(strings.TrimSpace(body), "?.!")
+	lower := strings.ToLower(body)
+	for _, marker := range []string{" of ", " for ", " in "} {
+		if idx := strings.LastIndex(lower, marker); idx > 0 {
+			attribute := strings.TrimSpace(body[:idx])
+			subject := strings.TrimSpace(body[idx+len(marker):])
+			return cleanDescriptivePhrase(subject), cleanDescriptivePhrase(attribute)
+		}
+	}
+	entities := namedEntitiesFromQuestion(body)
+	if len(entities) > 0 {
+		subject := entities[len(entities)-1]
+		attr := strings.TrimSpace(strings.Replace(strings.ToLower(body), strings.ToLower(subject), "", 1))
+		return cleanDescriptivePhrase(subject), cleanDescriptivePhrase(attr)
+	}
+	return "", cleanDescriptivePhrase(body)
+}
+
+func trimTrailingQuestionPhrase(body string, phrases []string) string {
+	lower := strings.ToLower(body)
+	for _, phrase := range phrases {
+		if idx := strings.LastIndex(lower, phrase); idx >= 0 {
+			body = body[:idx]
+			break
+		}
+	}
+	return strings.TrimSpace(body)
+}
+
+func cleanDescriptivePhrase(input string) string {
+	input = strings.Trim(input, " \t\n\r?.!,;:\"'’“”‘’[]{}()")
+	parts := surfaceWords(input)
+	var kept []string
+	for _, part := range parts {
+		token := strings.ToLower(part)
+		if structuralQuestionToken(token) || structuralRelationGlue(token) || descriptiveLeadToken(token) {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return strings.TrimSpace(strings.Join(kept, " "))
+}
+
+func descriptiveLeadToken(token string) bool {
+	switch token {
+	case "describe", "explain", "tell", "about", "look", "like", "represent", "mean", "does":
+		return true
+	default:
+		return false
+	}
 }
 
 func namedEntitiesFromQuestion(query string) []string {
@@ -479,7 +587,7 @@ func structuralRelationGlue(token string) bool {
 
 func (s *Service) answerExtractiveFromEvidenceLoop(ctx context.Context, req ChatRequest, query string, analysis QuestionAnalysis, initial []domain.SearchResult) (string, []evidenceCandidate, evidenceLoopUsage, bool) {
 	switch analysis.AnswerType {
-	case "boolean", "value_list":
+	case "boolean", "value_list", "descriptive":
 	default:
 		return "", nil, evidenceLoopUsage{}, false
 	}
@@ -490,7 +598,12 @@ func (s *Service) answerExtractiveFromEvidenceLoop(ctx context.Context, req Chat
 	seen := map[string]bool{}
 	results := initial
 	for loop := 1; loop <= maxLoops; loop++ {
-		if selected, ok := selectEvidenceCandidates(analysis, results, s.cfg); ok {
+		if analysis.AnswerType == "descriptive" {
+			if selected, ok := selectDescriptiveEvidenceCandidates(analysis, results, s.cfg); ok {
+				answer := composeDescriptiveAnswer(selected)
+				return answer, selected, evidenceLoopUsage{loopCount: loop, confidence: selected[0].score}, true
+			}
+		} else if selected, ok := selectEvidenceCandidates(analysis, results, s.cfg); ok {
 			answer, ok := composeTypedAnswer(analysis, selected)
 			if ok {
 				return answer, []evidenceCandidate{selected}, evidenceLoopUsage{loopCount: loop, confidence: selected.score}, true
@@ -502,7 +615,7 @@ func (s *Service) answerExtractiveFromEvidenceLoop(ctx context.Context, req Chat
 		if loop == maxLoops || len(analysis.FallbackQueries) == 0 || s.index == nil {
 			break
 		}
-		fallback, err := s.index.SearchMulti(ctx, analysis.FallbackQueries, fallbackLimit(analysis, s.cfg), req.APIKeyACL)
+		fallback, err := s.index.SearchMultiWithFilter(ctx, analysis.FallbackQueries, fallbackLimit(analysis, s.cfg), rag.SearchFilter{ACL: req.APIKeyACL, DatasetIDs: req.DatasetIDs, SourceIDs: req.SourceIDs})
 		if err != nil {
 			break
 		}
@@ -555,6 +668,165 @@ func selectEvidenceCandidates(analysis QuestionAnalysis, results []domain.Search
 		return evidenceCandidate{}, false
 	}
 	return best, true
+}
+
+func selectDescriptiveEvidenceCandidates(analysis QuestionAnalysis, results []domain.SearchResult, cfg *config.Config) ([]evidenceCandidate, bool) {
+	limit := candidateSentenceLimit(cfg)
+	var candidates []evidenceCandidate
+	for _, result := range results {
+		for _, sentence := range sentenceSpans(result.Chunk.Text) {
+			sentence = strings.Join(strings.Fields(sentence), " ")
+			if sentence == "" {
+				continue
+			}
+			candidate := evidenceCandidate{result: result, text: sentence}
+			candidate.score = scoreDescriptiveEvidenceCandidate(analysis, candidate)
+			if candidate.score > 0 {
+				candidates = append(candidates, candidate)
+			}
+			if len(candidates) >= limit {
+				break
+			}
+		}
+		if len(candidates) >= limit {
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, false
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].score > candidates[j].score
+	})
+	var selected []evidenceCandidate
+	seen := map[string]bool{}
+	for _, candidate := range candidates {
+		if candidate.score < 6 {
+			continue
+		}
+		key := strings.ToLower(candidate.text)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		selected = append(selected, candidate)
+		if len(selected) == 3 {
+			break
+		}
+	}
+	return selected, len(selected) > 0
+}
+
+func scoreDescriptiveEvidenceCandidate(analysis QuestionAnalysis, candidate evidenceCandidate) float64 {
+	attributeTerms := descriptiveAttributeTerms(analysis)
+	if len(attributeTerms) == 0 || !containsAnyLexicalTerm(candidate.text, attributeTerms) {
+		return 0
+	}
+	if descriptiveResidueWithoutAttribute(candidate.text, attributeTerms) || describesDifferentObject(candidate.text, attributeTerms) {
+		return 0
+	}
+	subjectScore := 0.0
+	for _, subject := range analysis.SubjectEntities {
+		switch {
+		case candidateContainsEntity(candidate.text, subject):
+			subjectScore += 4
+		case candidateContextContainsEntity(candidate.result, subject):
+			subjectScore += 2
+		default:
+			return 0
+		}
+	}
+	haystack := lexicalTokenSet(candidate.text)
+	attributeHits := 0
+	for _, term := range attributeTerms {
+		if haystack[term] {
+			attributeHits++
+		}
+	}
+	score := subjectScore + float64(attributeHits*5)
+	score += descriptiveVerbScore(candidate.text)
+	score += proximityScore(candidate.text, analysis.SubjectEntities, attributeTerms)
+	if startsWithInfoboxResidue(candidate.text) {
+		score -= 8
+	}
+	if len(strings.Fields(candidate.text)) < 5 {
+		score -= 4
+	}
+	if score < 0 {
+		return 0
+	}
+	return score
+}
+
+func descriptiveAttributeTerms(analysis QuestionAnalysis) []string {
+	var terms []string
+	for _, target := range analysis.TargetEntities {
+		terms = append(terms, lexicalTokens(target)...)
+	}
+	terms = append(terms, analysis.RelationTerms...)
+	terms = append(terms, analysis.AnswerTerms...)
+	return uniqueStringsLocal(terms)
+}
+
+func containsAnyLexicalTerm(text string, terms []string) bool {
+	haystack := lexicalTokenSet(text)
+	for _, term := range terms {
+		if haystack[term] {
+			return true
+		}
+	}
+	return false
+}
+
+func descriptiveResidueWithoutAttribute(text string, attributeTerms []string) bool {
+	if containsAnyLexicalTerm(text, attributeTerms) {
+		return false
+	}
+	return startsWithInfoboxResidue(text)
+}
+
+func startsWithInfoboxResidue(text string) bool {
+	fields := lexicalTokens(text)
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "motto", "anthem", "emblem", "capital", "largest", "official", "language", "demonym", "government":
+		return true
+	default:
+		return false
+	}
+}
+
+func describesDifferentObject(text string, attributeTerms []string) bool {
+	fields := lexicalTokens(text)
+	if len(fields) == 0 {
+		return false
+	}
+	lead := fields[0]
+	if lead == "the" && len(fields) > 1 {
+		lead = fields[1]
+	}
+	if lead != "emblem" {
+		return false
+	}
+	for _, term := range attributeTerms {
+		if term == "emblem" {
+			return false
+		}
+	}
+	return true
+}
+
+func descriptiveVerbScore(text string) float64 {
+	haystack := lexicalTokenSet(text)
+	score := 0.0
+	for _, term := range []string{"is", "are", "has", "have", "depict", "depicts", "feature", "features", "consist", "consists", "comprise", "comprises"} {
+		if haystack[term] {
+			score += 1.5
+		}
+	}
+	return score
 }
 
 func scoreEvidenceCandidate(analysis QuestionAnalysis, candidate evidenceCandidate, cfg *config.Config) float64 {
@@ -813,6 +1085,24 @@ func composeTypedAnswer(analysis QuestionAnalysis, selected evidenceCandidate) (
 	default:
 		return "", false
 	}
+}
+
+func composeDescriptiveAnswer(selected []evidenceCandidate) string {
+	var parts []string
+	seen := map[string]bool{}
+	for _, candidate := range selected {
+		text := strings.TrimSpace(candidate.text)
+		if text == "" {
+			continue
+		}
+		key := strings.ToLower(text)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		parts = append(parts, text)
+	}
+	return compact(strings.Join(parts, " "), 900)
 }
 
 func citationsForEvidence(query string, selected []evidenceCandidate) []domain.Citation {

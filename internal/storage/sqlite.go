@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -40,8 +41,13 @@ func (s *SQLiteStore) migrate() error {
 			id text primary key,
 			kind text not null,
 			location text not null,
+			dataset_id text not null default '',
+			dataset_name text not null default '',
 			status text not null,
 			last_sync_at text,
+			last_error text not null default '',
+			document_count integer not null default 0,
+			skipped_count integer not null default 0,
 			checkpoint blob,
 			description text,
 			options_json text not null default '{}'
@@ -76,6 +82,17 @@ func (s *SQLiteStore) migrate() error {
 			return err
 		}
 	}
+	for _, stmt := range []string{
+		`alter table sources add column dataset_id text not null default '';`,
+		`alter table sources add column dataset_name text not null default '';`,
+		`alter table sources add column last_error text not null default '';`,
+		`alter table sources add column document_count integer not null default 0;`,
+		`alter table sources add column skipped_count integer not null default 0;`,
+	} {
+		if _, err := s.db.Exec(stmt); err != nil && !isDuplicateColumn(err) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -85,15 +102,15 @@ func (s *SQLiteStore) UpsertSource(ctx context.Context, src domain.Source) error
 	if src.LastSyncAt != nil {
 		lastSync = src.LastSyncAt.Format(time.RFC3339Nano)
 	}
-	_, err := s.db.ExecContext(ctx, `insert into sources(id,kind,location,status,last_sync_at,checkpoint,description,options_json)
-		values(?,?,?,?,?,?,?,?)
-		on conflict(id) do update set kind=excluded.kind, location=excluded.location, status=excluded.status, last_sync_at=excluded.last_sync_at, checkpoint=excluded.checkpoint, description=excluded.description, options_json=excluded.options_json`,
-		src.ID, src.Kind, src.Location, src.Status, lastSync, src.Checkpoint, src.Description, string(optionsJSON))
+	_, err := s.db.ExecContext(ctx, `insert into sources(id,kind,location,dataset_id,dataset_name,status,last_sync_at,last_error,document_count,skipped_count,checkpoint,description,options_json)
+		values(?,?,?,?,?,?,?,?,?,?,?,?,?)
+		on conflict(id) do update set kind=excluded.kind, location=excluded.location, dataset_id=excluded.dataset_id, dataset_name=excluded.dataset_name, status=excluded.status, last_sync_at=excluded.last_sync_at, last_error=excluded.last_error, document_count=excluded.document_count, skipped_count=excluded.skipped_count, checkpoint=excluded.checkpoint, description=excluded.description, options_json=excluded.options_json`,
+		src.ID, src.Kind, src.Location, src.DatasetID, src.DatasetName, src.Status, lastSync, src.LastError, src.DocumentCount, src.SkippedCount, src.Checkpoint, src.Description, string(optionsJSON))
 	return err
 }
 
 func (s *SQLiteStore) ListSources(ctx context.Context) ([]domain.Source, error) {
-	rows, err := s.db.QueryContext(ctx, `select id, kind, location, status, last_sync_at, checkpoint, description, options_json from sources order by id`)
+	rows, err := s.db.QueryContext(ctx, `select id, kind, location, dataset_id, dataset_name, status, last_sync_at, last_error, document_count, skipped_count, checkpoint, description, options_json from sources order by id`)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +120,7 @@ func (s *SQLiteStore) ListSources(ctx context.Context) ([]domain.Source, error) 
 		var src domain.Source
 		var lastSync sql.NullString
 		var optionsJSON string
-		if err := rows.Scan(&src.ID, &src.Kind, &src.Location, &src.Status, &lastSync, &src.Checkpoint, &src.Description, &optionsJSON); err != nil {
+		if err := rows.Scan(&src.ID, &src.Kind, &src.Location, &src.DatasetID, &src.DatasetName, &src.Status, &lastSync, &src.LastError, &src.DocumentCount, &src.SkippedCount, &src.Checkpoint, &src.Description, &optionsJSON); err != nil {
 			return nil, err
 		}
 		if lastSync.Valid {
@@ -120,8 +137,8 @@ func (s *SQLiteStore) LoadSource(ctx context.Context, id string) (domain.Source,
 	var src domain.Source
 	var lastSync sql.NullString
 	var optionsJSON string
-	err := s.db.QueryRowContext(ctx, `select id, kind, location, status, last_sync_at, checkpoint, description, options_json from sources where id=?`, id).
-		Scan(&src.ID, &src.Kind, &src.Location, &src.Status, &lastSync, &src.Checkpoint, &src.Description, &optionsJSON)
+	err := s.db.QueryRowContext(ctx, `select id, kind, location, dataset_id, dataset_name, status, last_sync_at, last_error, document_count, skipped_count, checkpoint, description, options_json from sources where id=?`, id).
+		Scan(&src.ID, &src.Kind, &src.Location, &src.DatasetID, &src.DatasetName, &src.Status, &lastSync, &src.LastError, &src.DocumentCount, &src.SkippedCount, &src.Checkpoint, &src.Description, &optionsJSON)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return src, ErrNotFound
@@ -216,3 +233,7 @@ func boolToInt(v bool) int {
 }
 
 var ErrNotFound = fmt.Errorf("not found")
+
+func isDuplicateColumn(err error) bool {
+	return strings.Contains(strings.ToLower(err.Error()), "duplicate column")
+}

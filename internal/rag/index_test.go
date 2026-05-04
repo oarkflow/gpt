@@ -511,6 +511,49 @@ func TestSearchMultiReturnsMultipleSources(t *testing.T) {
 	}
 }
 
+func TestSearchMultiWithFilterRestrictsDatasetsAndSources(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	meta, err := storage.NewSQLiteStore(filepath.Join(root, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := storage.NewDocumentStore(filepath.Join(root, "docs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := NewIndex(Options{
+		DataDir:       filepath.Join(root, "index"),
+		DocumentStore: docs,
+		MetaStore:     meta,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, doc := range []domain.Document{
+		{SourceID: "wiki", URI: "memory://wiki", Title: "Nepal", Content: "Capital\nKathmandu is the capital of Nepal.", Metadata: map[string]string{"dataset_id": "country"}},
+		{SourceID: "crm", URI: "memory://crm", Title: "Kathmandu Account", Content: "Capital\nKathmandu Capital LLC is a customer account.", Metadata: map[string]string{"dataset_id": "sales"}},
+	} {
+		if err := index.AddDocument(ctx, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	results, err := index.SearchMultiWithFilter(ctx, []string{"Kathmandu capital"}, 5, SearchFilter{DatasetIDs: []string{"sales"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) == 0 || results[0].Citation.SourceID != "crm" {
+		t.Fatalf("expected sales dataset result, got %#v", results)
+	}
+	results, err = index.SearchMultiWithFilter(ctx, []string{"Kathmandu capital"}, 5, SearchFilter{SourceIDs: []string{"wiki"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) == 0 || results[0].Citation.SourceID != "wiki" {
+		t.Fatalf("expected wiki source result, got %#v", results)
+	}
+}
+
 func TestChunkDocumentBuildsSectionBuckets(t *testing.T) {
 	chunks := ChunkDocument(domain.Document{
 		ID:       "doc",

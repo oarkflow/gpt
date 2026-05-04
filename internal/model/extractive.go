@@ -88,6 +88,12 @@ func extractiveEvidence(query, answerQuery, originalQuery, contextText string) s
 	if isYesNoQuestion(originalQuery) {
 		return "This information was not found in the ingested data."
 	}
+	if answer := bestDescriptiveEvidenceAnswer(query, originalQuery, rawQueryTokens, candidates); answer != "" {
+		return compactRunes(answer, 1200)
+	}
+	if isDescriptiveQuestion(originalQuery) {
+		return "This information was not found in the ingested data."
+	}
 
 	// Try each candidate until one passes the overlap check.
 	for _, c := range candidates {
@@ -105,6 +111,7 @@ func extractiveEvidence(query, answerQuery, originalQuery, contextText string) s
 
 type evidenceBlock struct {
 	Text      string
+	Body      string
 	ScoreText string
 }
 
@@ -113,16 +120,19 @@ func contextBlocks(input string) []evidenceBlock {
 	raw := strings.Split(input, "\n\n")
 	blocks := make([]evidenceBlock, 0, len(raw))
 	for _, block := range raw {
-		block, scoreText := stripContextHeader(block)
+		block, scoreText, body := stripContextHeader(block)
 		block = referenceMarkerPattern.ReplaceAllString(block, " ")
 		block = stripLeadingReferenceResidue(block)
 		block = strings.Join(strings.Fields(block), " ")
 		if block == "" {
 			continue
 		}
+		body = referenceMarkerPattern.ReplaceAllString(body, " ")
+		body = stripLeadingReferenceResidue(body)
+		body = strings.Join(strings.Fields(body), " ")
 		scoreText = referenceMarkerPattern.ReplaceAllString(scoreText, " ")
 		scoreText = strings.Join(strings.Fields(scoreText), " ")
-		blocks = append(blocks, evidenceBlock{Text: block, ScoreText: scoreText})
+		blocks = append(blocks, evidenceBlock{Text: block, Body: body, ScoreText: scoreText})
 	}
 	return blocks
 }
@@ -138,23 +148,23 @@ func extractContextBlockSection(input string) string {
 	return input
 }
 
-func stripContextHeader(block string) (string, string) {
+func stripContextHeader(block string) (string, string, string) {
 	lines := strings.Split(block, "\n")
 	if len(lines) < 2 {
-		return block, block
+		return block, block, block
 	}
 	first := strings.TrimSpace(lines[0])
 	if strings.HasPrefix(first, "[") && strings.Contains(first, "]") {
 		body := stripBlockMetadata(lines[1:])
 		section, subject := evidenceFields(first)
 		if section == "" {
-			return body, body
+			return body, body, body
 		}
 		signal := sectionSignal(section, subject)
 		scoreSignal := strings.Repeat(signal+" ", 32) + " " + strings.Repeat(subject+" ", 32)
-		return section + "\n" + body, body + " " + scoreSignal
+		return section + "\n" + body, body + " " + scoreSignal, body
 	}
-	return block, block
+	return block, block, block
 }
 
 func stripBlockMetadata(lines []string) string {
@@ -334,14 +344,146 @@ func meaningfulTokenSet(input string) map[string]bool {
 func extractiveStopword(token string) bool {
 	switch token {
 	case "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
-		"give", "has", "have", "how", "in", "into", "is", "it", "of", "on",
+		"about", "describe", "does", "explain", "give", "has", "have", "how", "in", "into", "is", "it", "like", "look", "mean", "of", "on",
 		"or", "show", "that", "the", "their", "them", "there", "these", "this",
-		"those", "to", "was", "were", "what", "when", "where", "which", "who",
+		"those", "to", "tell", "was", "were", "what", "when", "where", "which", "who",
 		"with", "without", "page", "article", "source", "data", "information":
 		return true
 	default:
 		return false
 	}
+}
+
+func bestDescriptiveEvidenceAnswer(query, originalQuery string, rawQueryTokens []string, candidates []scoredEvidence) string {
+	if !isDescriptiveQuestion(originalQuery) {
+		return ""
+	}
+	attributeTerms := descriptiveAttributeTerms(query, originalQuery)
+	if len(attributeTerms) == 0 {
+		return ""
+	}
+	type spanScore struct {
+		text  string
+		score float64
+	}
+	var spans []spanScore
+	for _, c := range candidates {
+		if !hasEnoughMeaningfulOverlap(query, originalQuery, c.block.ScoreText) {
+			continue
+		}
+		body := c.block.Body
+		if body == "" {
+			body = c.block.Text
+		}
+		for _, span := range singleSentenceSpans(body) {
+			span = strings.Join(strings.Fields(stripLeadingReferenceResidue(referenceMarkerPattern.ReplaceAllString(span, " "))), " ")
+			if span == "" || !spanContainsAnyTerm(span, attributeTerms) || startsWithDescriptiveResidue(span) {
+				continue
+			}
+			score := overlapScore(rawQueryTokens, tokenSet(span)) + float64(attributeHitCount(span, attributeTerms))*4
+			if describesDifferentObject(span, attributeTerms) {
+				score -= 8
+			}
+			if score >= 4 {
+				spans = append(spans, spanScore{text: span, score: score})
+			}
+		}
+	}
+	if len(spans) == 0 {
+		return ""
+	}
+	sort.SliceStable(spans, func(i, j int) bool { return spans[i].score > spans[j].score })
+	var selected []string
+	seen := map[string]bool{}
+	for _, span := range spans {
+		key := strings.ToLower(span.text)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		selected = append(selected, span.text)
+		if len(selected) == 3 {
+			break
+		}
+	}
+	return strings.Join(selected, " ")
+}
+
+func isDescriptiveQuestion(query string) bool {
+	normalized := strings.ToLower(strings.Join(strings.Fields(query), " "))
+	return strings.HasPrefix(normalized, "describe ") ||
+		strings.HasPrefix(normalized, "explain ") ||
+		strings.HasPrefix(normalized, "tell me about ") ||
+		strings.HasPrefix(normalized, "what does ") ||
+		(strings.HasPrefix(normalized, "what is ") && strings.Contains(normalized, " like"))
+}
+
+func descriptiveAttributeTerms(query, originalQuery string) []string {
+	queryTokens := meaningfulTokenSet(query)
+	terms := nonEntityMeaningfulTokens(queryTokens, originalQuery)
+	var out []string
+	for token := range terms {
+		if extractiveStopword(token) {
+			continue
+		}
+		out = append(out, token)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func spanContainsAnyTerm(text string, terms []string) bool {
+	haystack := tokenSet(text)
+	for _, term := range terms {
+		if haystack[term] > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func attributeHitCount(text string, terms []string) int {
+	haystack := tokenSet(text)
+	hits := 0
+	for _, term := range terms {
+		if haystack[term] > 0 {
+			hits++
+		}
+	}
+	return hits
+}
+
+func startsWithDescriptiveResidue(text string) bool {
+	tokens := rawTokens(text)
+	if len(tokens) == 0 {
+		return false
+	}
+	switch tokens[0] {
+	case "motto", "anthem", "emblem", "capital", "largest", "official", "language", "demonym", "government":
+		return true
+	default:
+		return false
+	}
+}
+
+func describesDifferentObject(text string, attributeTerms []string) bool {
+	tokens := rawTokens(text)
+	if len(tokens) == 0 {
+		return false
+	}
+	lead := tokens[0]
+	if lead == "the" && len(tokens) > 1 {
+		lead = tokens[1]
+	}
+	if lead != "emblem" {
+		return false
+	}
+	for _, term := range attributeTerms {
+		if term == "emblem" {
+			return false
+		}
+	}
+	return true
 }
 
 type scoredEvidence struct {

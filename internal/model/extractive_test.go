@@ -124,6 +124,62 @@ func TestExtractiveProviderRanksSectionTitleOverBodyEntity(t *testing.T) {
 	}
 }
 
+func TestExtractiveProviderDescriptiveQuestionSkipsInfoboxResidue(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query: "describe flag nepal",
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[wiki] https://en.wikipedia.org/wiki/Nepal / Flag\nSection: Flag\nURL: https://en.wikipedia.org/wiki/Nepal\nScore: 39.0000\nEmblem Motto: Janani Janmabhumishcha Swargadapi Gariyasi Mother and Motherland are Greater Than Heaven. Anthem: Sayaun Thunga Phulka Hundreds of Flowers. The national flag of Nepal is the world's only non-quadrilateral national flag. It is a simplified combination of two single pennons.\n\n### USER QUESTION\nDescribe flag of Nepal\n\n### ANSWER\n"},
+			{Role: "user", Content: "Describe flag of Nepal"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resp.Content, "world's only non-quadrilateral national flag") {
+		t.Fatalf("expected real flag description, got %q", resp.Content)
+	}
+	for _, disallowed := range []string{"Motto", "Anthem", "Emblem"} {
+		if strings.Contains(resp.Content, disallowed) {
+			t.Fatalf("expected infobox residue to be skipped, got %q", resp.Content)
+		}
+	}
+}
+
+func TestExtractiveProviderDescriptiveQuestionReturnsNotFoundForSectionOnlyMatch(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query: "describe flag nepal",
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[wiki] https://en.wikipedia.org/wiki/Nepal / Flag\nSection: Flag\nURL: https://en.wikipedia.org/wiki/Nepal\nScore: 39.0000\nEmblem Motto: Janani Janmabhumishcha Swargadapi Gariyasi Mother and Motherland are Greater Than Heaven. Anthem: Sayaun Thunga Phulka Hundreds of Flowers.\n\n### USER QUESTION\nDescribe flag of Nepal\n\n### ANSWER\n"},
+			{Role: "user", Content: "Describe flag of Nepal"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content != "This information was not found in the ingested data." {
+		t.Fatalf("expected not found for section-only flag evidence, got %q", resp.Content)
+	}
+}
+
+func TestExtractiveProviderDescriptiveQuestionRejectsDifferentObject(t *testing.T) {
+	provider := NewExtractiveProvider("extractive")
+	resp, err := provider.Complete(context.Background(), CompletionRequest{
+		Query: "describe flag nepal",
+		Messages: []domain.Message{
+			{Role: "system", Content: "### CONTEXT BLOCKS\n[wiki] https://en.wikipedia.org/wiki/Nepal / Sport Volleyball\nSection: Sport Volleyball\nURL: https://en.wikipedia.org/wiki/Nepal\nScore: 20.0000\nThe emblem of Nepal depicts the snowy Himalayas with the national flag at the crest.\n\n### USER QUESTION\nDescribe flag of Nepal\n\n### ANSWER\n"},
+			{Role: "user", Content: "Describe flag of Nepal"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Content != "This information was not found in the ingested data." {
+		t.Fatalf("expected not found for emblem description, got %q", resp.Content)
+	}
+}
+
 func TestExtractiveProviderPrefersFieldBucketOverSubjectParagraph(t *testing.T) {
 	provider := NewExtractiveProvider("extractive")
 	resp, err := provider.Complete(context.Background(), CompletionRequest{

@@ -32,14 +32,19 @@ type Chunk struct {
 }
 
 type Source struct {
-	ID          string            `json:"id"`
-	Kind        string            `json:"kind"`
-	Location    string            `json:"location"`
-	Status      string            `json:"status"`
-	LastSyncAt  *time.Time        `json:"last_sync_at,omitempty"`
-	Checkpoint  []byte            `json:"checkpoint,omitempty"`
-	Description string            `json:"description,omitempty"`
-	Options     map[string]string `json:"options,omitempty"`
+	ID            string            `json:"id"`
+	Kind          string            `json:"kind"`
+	Location      string            `json:"location"`
+	DatasetID     string            `json:"dataset_id,omitempty"`
+	DatasetName   string            `json:"dataset_name,omitempty"`
+	Status        string            `json:"status"`
+	LastSyncAt    *time.Time        `json:"last_sync_at,omitempty"`
+	LastError     string            `json:"last_error,omitempty"`
+	DocumentCount int               `json:"document_count,omitempty"`
+	SkippedCount  int               `json:"skipped_count,omitempty"`
+	Checkpoint    []byte            `json:"checkpoint,omitempty"`
+	Description   string            `json:"description,omitempty"`
+	Options       map[string]string `json:"options,omitempty"`
 }
 
 type Session struct {

@@ -17,7 +17,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func TestSQLiteConnectorStreamsRowsAsDocuments(t *testing.T) {
+func TestSQLiteConnectorStreamsRowsThroughParserPipeline(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "source.db")
 	db, err := sql.Open("sqlite", dbPath)
@@ -43,14 +43,28 @@ func TestSQLiteConnectorStreamsRowsAsDocuments(t *testing.T) {
 			"content_columns": "body,tag",
 		},
 	}, driver: "sqlite"}
-	docs, errs := connector.Stream(ctx)
+	items, errs := connector.Stream(ctx)
 	var got []string
-	for docs != nil || errs != nil {
+	for items != nil || errs != nil {
 		select {
-		case doc, ok := <-docs:
+		case item, ok := <-items:
 			if !ok {
-				docs = nil
+				items = nil
 				continue
+			}
+			doc, err := documentFromRaw(config.SourceConfig{
+				ID:          "articles",
+				Kind:        "sqlite",
+				Location:    dbPath,
+				DatasetID:   "articles",
+				DatasetName: "Articles",
+				Options: map[string]string{
+					"acl":             "default,admin",
+					"content_columns": "body,tag",
+				},
+			}, item)
+			if err != nil {
+				t.Fatal(err)
 			}
 			got = append(got, doc.Title+"|"+doc.Content+"|"+doc.Metadata["column.tag"])
 		case err, ok := <-errs:
@@ -98,6 +112,21 @@ func TestVendorsIncludesImplementedConnectors(t *testing.T) {
 	}
 }
 
+func TestVendorsSplitConnectorsAndParsers(t *testing.T) {
+	vendors := Vendors()
+	implementedParsers := map[string]bool{}
+	for _, vendor := range vendors {
+		if vendor.Category == "parser" && vendor.Status == "implemented" {
+			implementedParsers[vendor.Kind] = true
+		}
+	}
+	for _, kind := range []string{"text", "html", "json", "jsonl", "csv", "tsv"} {
+		if !implementedParsers[kind] {
+			t.Fatalf("expected %s parser to be implemented", kind)
+		}
+	}
+}
+
 func TestNormalizeAdhocSourceInfersHTTPAndStableID(t *testing.T) {
 	src, err := NormalizeAdhocSource(config.SourceConfig{Location: "https://en.wikipedia.org/wiki/Nepal"})
 	if err != nil {
@@ -111,6 +140,26 @@ func TestNormalizeAdhocSourceInfersHTTPAndStableID(t *testing.T) {
 	}
 	if src.Options["acl"] != "default,admin" {
 		t.Fatalf("expected default acl, got %#v", src.Options)
+	}
+	if src.DatasetID != src.ID || src.Options["dataset_id"] != src.ID {
+		t.Fatalf("expected dataset to default to source id, got %#v", src)
+	}
+}
+
+func TestNormalizeAdhocSourcePreservesDatasetOverride(t *testing.T) {
+	src, err := NormalizeAdhocSource(config.SourceConfig{
+		Location:    "https://example.com/docs",
+		DatasetID:   "product-docs",
+		DatasetName: "Product Docs",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.DatasetID != "product-docs" || src.DatasetName != "Product Docs" {
+		t.Fatalf("unexpected dataset fields %#v", src)
+	}
+	if src.Options["dataset_id"] != "product-docs" || src.Options["dataset_name"] != "Product Docs" {
+		t.Fatalf("expected dataset options, got %#v", src.Options)
 	}
 }
 
@@ -160,8 +209,12 @@ func TestSyncAdhocSourcePersistsAndIndexesHTTPSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.SyncAdhocSource(ctx, src); err != nil {
+	result, err := service.SyncAdhocSourceWithResult(ctx, src)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if result.Indexed != 1 || result.Skipped != 0 || result.DatasetID != normalized.ID {
+		t.Fatalf("unexpected ingest result %#v", result)
 	}
 	persisted, err := meta.LoadSource(ctx, normalized.ID)
 	if err != nil {
@@ -169,6 +222,9 @@ func TestSyncAdhocSourcePersistsAndIndexesHTTPSource(t *testing.T) {
 	}
 	if persisted.Status != "ready" || persisted.Location != server.URL {
 		t.Fatalf("unexpected persisted source %#v", persisted)
+	}
+	if persisted.DatasetID != normalized.ID || persisted.DocumentCount != 1 {
+		t.Fatalf("expected persisted dataset stats, got %#v", persisted)
 	}
 	results, err := index.Search(ctx, "Kathmandu capital Nepal", 3, nil)
 	if err != nil {
@@ -179,6 +235,69 @@ func TestSyncAdhocSourcePersistsAndIndexesHTTPSource(t *testing.T) {
 	}
 	if err := service.SyncSource(ctx, normalized.ID); err != nil {
 		t.Fatalf("expected persisted source id to sync without config: %v", err)
+	}
+	resynced, err := service.SyncSourceWithResult(ctx, normalized.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resynced.Indexed != 0 || resynced.Skipped != 1 {
+		t.Fatalf("expected checksum skip on unchanged source, got %#v", resynced)
+	}
+}
+
+func TestSyncAdhocSourceMarksMissingDocumentsStale(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	sourceDir := filepath.Join(root, "source")
+	if err := os.Mkdir(sourceDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepPath := filepath.Join(sourceDir, "keep.txt")
+	dropPath := filepath.Join(sourceDir, "drop.txt")
+	if err := os.WriteFile(keepPath, []byte("Retained alpha document."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropPath, []byte("Removed beta document."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := storage.NewSQLiteStore(filepath.Join(root, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := storage.NewDocumentStore(filepath.Join(root, "documents"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	index, err := rag.NewIndex(rag.Options{DataDir: filepath.Join(root, "index"), DocumentStore: docs, MetaStore: meta})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(Options{
+		Config:    &config.Config{},
+		Index:     index,
+		MetaStore: meta,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	src := config.SourceConfig{ID: "files", Kind: "file", Location: sourceDir, Options: map[string]string{"acl": "default,admin"}}
+	if _, err := service.SyncAdhocSourceWithResult(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dropPath); err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.SyncAdhocSourceWithResult(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Stale != 1 {
+		t.Fatalf("expected one stale document, got %#v", result)
+	}
+	results, err := index.Search(ctx, "Removed beta", 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("expected stale document to disappear from active search, got %#v", results)
 	}
 }
 

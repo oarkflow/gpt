@@ -200,7 +200,9 @@ func (s *Server) handleChat(c fiber.Ctx, p principal) error {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
-		Stream bool `json:"stream"`
+		Stream     bool     `json:"stream"`
+		DatasetIDs []string `json:"dataset_ids"`
+		SourceIDs  []string `json:"source_ids"`
 	}
 	if err := c.Bind().Body(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
@@ -210,9 +212,9 @@ func (s *Server) handleChat(c fiber.Ctx, p principal) error {
 		messages = append(messages, domain.Message{Role: m.Role, Content: m.Content, Time: time.Now().UTC()})
 	}
 	if req.Stream {
-		return s.streamChat(c, req.Model, messages, p)
+		return s.streamChat(c, req.Model, messages, p, req.DatasetIDs, req.SourceIDs)
 	}
-	resp, err := s.chat.Chat(c.Context(), session.ChatRequest{Model: req.Model, Messages: messages, APIKeyACL: aclForPrincipal(p)})
+	resp, err := s.chat.Chat(c.Context(), session.ChatRequest{Model: req.Model, Messages: messages, APIKeyACL: aclForPrincipal(p), DatasetIDs: req.DatasetIDs, SourceIDs: req.SourceIDs})
 	if err != nil {
 		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
 	}
@@ -235,8 +237,8 @@ func (s *Server) handleChat(c fiber.Ctx, p principal) error {
 	})
 }
 
-func (s *Server) streamChat(c fiber.Ctx, modelName string, messages []domain.Message, p principal) error {
-	events, citations, err := s.chat.StreamChat(c.Context(), session.ChatRequest{Model: modelName, Messages: messages, APIKeyACL: aclForPrincipal(p)})
+func (s *Server) streamChat(c fiber.Ctx, modelName string, messages []domain.Message, p principal, datasetIDs, sourceIDs []string) error {
+	events, citations, err := s.chat.StreamChat(c.Context(), session.ChatRequest{Model: modelName, Messages: messages, APIKeyACL: aclForPrincipal(p), DatasetIDs: datasetIDs, SourceIDs: sourceIDs})
 	if err != nil {
 		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": err.Error()})
 	}
@@ -280,14 +282,16 @@ func (s *Server) handleModels(c fiber.Ctx, p principal) error {
 
 func (s *Server) handleSearch(c fiber.Ctx, p principal) error {
 	var req struct {
-		Query string `json:"query"`
-		Limit int    `json:"limit"`
+		Query      string   `json:"query"`
+		Limit      int      `json:"limit"`
+		DatasetIDs []string `json:"dataset_ids"`
+		SourceIDs  []string `json:"source_ids"`
 	}
 	if err := c.Bind().Body(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
 	queries := rag.NewSynonymGraph(s.cfg.RAG.QueryAliases, s.cfg.RAG.QueryStopwords).ExpandQueries(req.Query)
-	results, err := s.index.SearchMulti(c.Context(), queries, req.Limit, aclForPrincipal(p))
+	results, err := s.index.SearchMultiWithFilter(c.Context(), queries, req.Limit, rag.SearchFilter{ACL: aclForPrincipal(p), DatasetIDs: req.DatasetIDs, SourceIDs: req.SourceIDs})
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
@@ -300,34 +304,40 @@ func (s *Server) handleIngestFiles(c fiber.Ctx, p principal) error {
 
 func (s *Server) handleIngestSource(c fiber.Ctx, p principal) error {
 	var req struct {
-		SourceID string            `json:"source_id"`
-		ID       string            `json:"id"`
-		Kind     string            `json:"kind"`
-		Location string            `json:"location"`
-		Options  map[string]string `json:"options"`
+		SourceID    string            `json:"source_id"`
+		ID          string            `json:"id"`
+		Kind        string            `json:"kind"`
+		Location    string            `json:"location"`
+		DatasetID   string            `json:"dataset_id"`
+		DatasetName string            `json:"dataset_name"`
+		Options     map[string]string `json:"options"`
 	}
 	if err := c.Bind().Body(&req); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
 	if strings.TrimSpace(req.Location) != "" {
 		src, err := ingest.NormalizeAdhocSource(config.SourceConfig{
-			ID:       req.ID,
-			Kind:     req.Kind,
-			Location: req.Location,
-			Options:  req.Options,
+			ID:          req.ID,
+			Kind:        req.Kind,
+			Location:    req.Location,
+			DatasetID:   req.DatasetID,
+			DatasetName: req.DatasetName,
+			Options:     req.Options,
 		})
 		if err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
-		if err := s.ingestor.SyncAdhocSource(c.Context(), src); err != nil {
+		result, err := s.ingestor.SyncAdhocSourceWithResult(c.Context(), src)
+		if err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
-		return c.JSON(fiber.Map{"ok": true, "source_id": src.ID})
+		return c.JSON(fiber.Map{"ok": true, "source_id": src.ID, "dataset_id": src.DatasetID, "result": result})
 	}
-	if err := s.ingestor.SyncSource(c.Context(), req.SourceID); err != nil {
+	result, err := s.ingestor.SyncSourceWithResult(c.Context(), req.SourceID)
+	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-	return c.JSON(fiber.Map{"ok": true, "source_id": req.SourceID})
+	return c.JSON(fiber.Map{"ok": true, "source_id": req.SourceID, "dataset_id": result.DatasetID, "result": result})
 }
 
 func (s *Server) handleSources(c fiber.Ctx, p principal) error {
@@ -404,11 +414,12 @@ func (s *Server) handleConnectorSync(c fiber.Ctx, p principal) error {
 	if id == "" {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "missing connector id"})
 	}
-	if err := s.ingestor.SyncSource(c.Context(), id); err != nil {
+	result, err := s.ingestor.SyncSourceWithResult(c.Context(), id)
+	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
 	s.reloadSnapshot = s.index.ReloadSnapshot()
-	return c.JSON(fiber.Map{"ok": true, "source_id": id})
+	return c.JSON(fiber.Map{"ok": true, "source_id": id, "dataset_id": result.DatasetID, "result": result})
 }
 
 func (s *Server) requestID(c fiber.Ctx) error {

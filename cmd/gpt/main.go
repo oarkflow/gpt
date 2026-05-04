@@ -97,6 +97,9 @@ func runIngest(args []string) error {
 	sourceID := fs.String("source", "", "source id; omit to sync all enabled sources")
 	adhocID := fs.String("id", "", "id for URL/path source ingestion")
 	adhocKind := fs.String("kind", "", "source kind for URL/path ingestion; inferred when omitted")
+	datasetID := fs.String("dataset-id", "", "dataset/collection id for this source")
+	datasetName := fs.String("dataset-name", "", "display name for this source dataset")
+	parser := fs.String("parser", "", "parser override: text, html, json, jsonl, csv, tsv")
 	acl := fs.String("acl", "default,admin", "comma-separated ACL for URL/path source ingestion")
 	maxBytes := fs.String("max-bytes", "", "max bytes for HTTP source ingestion")
 	userAgent := fs.String("user-agent", "", "user agent for HTTP source ingestion")
@@ -123,19 +126,25 @@ func runIngest(args []string) error {
 		if strings.TrimSpace(*userAgent) != "" {
 			options["user_agent"] = strings.TrimSpace(*userAgent)
 		}
+		if strings.TrimSpace(*parser) != "" {
+			options["parser"] = strings.TrimSpace(*parser)
+		}
 		src, err := ingest.NormalizeAdhocSource(config.SourceConfig{
-			ID:       *adhocID,
-			Kind:     *adhocKind,
-			Location: location,
-			Options:  options,
+			ID:          *adhocID,
+			Kind:        *adhocKind,
+			Location:    location,
+			DatasetID:   *datasetID,
+			DatasetName: *datasetName,
+			Options:     options,
 		})
 		if err != nil {
 			return err
 		}
-		if err := app.Ingestor.SyncAdhocSource(ctx, src); err != nil {
+		result, err := app.Ingestor.SyncAdhocSourceWithResult(ctx, src)
+		if err != nil {
 			return err
 		}
-		fmt.Printf("ingested source %q (%s); index stats: %+v\n", src.ID, src.Location, app.Index.Stats())
+		fmt.Printf("ingested source %q dataset %q (%s); emitted=%d indexed=%d skipped=%d failed=%d; index stats: %+v\n", src.ID, src.DatasetID, src.Location, result.Emitted, result.Indexed, result.Skipped, result.Failed, app.Index.Stats())
 		return nil
 	}
 	if *sourceID == "" {

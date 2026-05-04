@@ -115,11 +115,13 @@ type FeatureFlags struct {
 }
 
 type SourceConfig struct {
-	ID       string            `json:"id"`
-	Kind     string            `json:"kind"`
-	Location string            `json:"location"`
-	Enabled  bool              `json:"enabled"`
-	Options  map[string]string `json:"options"`
+	ID          string            `json:"id"`
+	Kind        string            `json:"kind"`
+	Location    string            `json:"location"`
+	DatasetID   string            `json:"dataset_id"`
+	DatasetName string            `json:"dataset_name"`
+	Enabled     bool              `json:"enabled"`
+	Options     map[string]string `json:"options"`
 }
 
 func Load(path string) (*Config, error) {

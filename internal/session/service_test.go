@@ -216,6 +216,49 @@ func TestAnalyzeQuestionInfersValueListWithoutConfigVocabulary(t *testing.T) {
 	}
 }
 
+func TestAnalyzeQuestionInfersDescriptiveSubjectAndAttribute(t *testing.T) {
+	analysis := analyzeQuestion("Describe flag of Nepal", &config.Config{})
+	if analysis.AnswerType != "descriptive" {
+		t.Fatalf("expected descriptive answer type, got %q", analysis.AnswerType)
+	}
+	if len(analysis.SubjectEntities) != 1 || analysis.SubjectEntities[0] != "Nepal" {
+		t.Fatalf("expected Nepal subject, got %#v", analysis.SubjectEntities)
+	}
+	if len(analysis.TargetEntities) != 1 || analysis.TargetEntities[0] != "flag" {
+		t.Fatalf("expected flag attribute, got %#v", analysis.TargetEntities)
+	}
+}
+
+func TestDescriptiveAnswerUsesBodyEvidenceNotInfoboxResidue(t *testing.T) {
+	query := "Describe flag of Nepal"
+	analysis := analyzeQuestion(query, &config.Config{})
+	results := []domain.SearchResult{
+		searchResultForTest("bad", "https://en.wikipedia.org/wiki/Nepal / Flag", "Emblem Motto: Janani Janmabhumishcha Swargadapi Gariyasi Mother and Motherland are Greater Than Heaven. Anthem: Sayaun Thunga Phulka Hundreds of Flowers."),
+		searchResultForTest("right", "https://en.wikipedia.org/wiki/Nepal / Flag", "The national flag of Nepal is the world's only non-quadrilateral national flag. It is a simplified combination of two single pennons."),
+		searchResultForTest("noise", "https://en.wikipedia.org/wiki/Nepal / Sport Volleyball", "The emblem of Nepal depicts the snowy Himalayas with the national flag at the crest."),
+	}
+	service := &Service{cfg: &config.Config{}}
+	answer, selected, _, ok := service.answerExtractiveFromEvidenceLoop(context.Background(), ChatRequest{}, query, analysis, results)
+	if !ok {
+		t.Fatal("expected descriptive answer")
+	}
+	if !strings.Contains(answer, "world's only non-quadrilateral national flag") {
+		t.Fatalf("expected flag description, got %q", answer)
+	}
+	for _, disallowed := range []string{"Motto", "Anthem", "Emblem"} {
+		if strings.Contains(answer, disallowed) {
+			t.Fatalf("answer included infobox residue %q: %q", disallowed, answer)
+		}
+	}
+	if len(selected) == 0 || selected[0].result.Chunk.ID != "right" {
+		t.Fatalf("expected right evidence selected, got %#v", selected)
+	}
+	citations := citationsForEvidence(query, selected)
+	if len(citations) != 1 || citations[0].ChunkID != "right" {
+		t.Fatalf("expected only selected citation, got %#v", citations)
+	}
+}
+
 func TestValueListAnswerUsesSelectedSentenceEvidence(t *testing.T) {
 	query := "In which directions India borders with Nepal?"
 	analysis := analyzeQuestion(query, &config.Config{})
